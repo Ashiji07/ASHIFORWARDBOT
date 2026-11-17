@@ -4,11 +4,13 @@ Telegram self-forwarder + control bot.
 - A private control bot (BOT_TOKEN) gives you a TeleFeed-style button menu to configure everything.
 - Config is saved inside your Saved Messages, so Render's wiped disk doesn't matter.
 """
-import asyncio, datetime, io, json, os, re, tempfile, threading, time
+import asyncio, base64, contextvars, datetime, hashlib, io, json, os, re, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from zoneinfo import ZoneInfo
 from telethon import TelegramClient, events, Button
-from telethon.errors import FloodWaitError, MessageNotModifiedError
+from cryptography.fernet import Fernet
+from telethon.errors import (FloodWaitError, MessageNotModifiedError, PhoneCodeExpiredError,
+                             PhoneCodeInvalidError, PhoneNumberInvalidError, SessionPasswordNeededError)
 from telethon.sessions import StringSession
 
 API_ID = int(os.environ["API_ID"])
@@ -23,12 +25,53 @@ TZ = ZoneInfo(TZ_NAME)
 LOOP = asyncio.new_event_loop()          # Python 3.14+ no longer creates one automatically
 asyncio.set_event_loop(LOOP)
 
-user = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
 bot = TelegramClient(StringSession(), API_ID, API_HASH)
-user.parse_mode = None
 bot.parse_mode = None
+BOTID = {"id": 0}
+MAX_USERS = int(os.environ.get("MAX_USERS", "10"))
+FERNET = Fernet(base64.urlsafe_b64encode(hashlib.sha256(((os.environ.get("ENC_SECRET") or BOT_TOKEN) + "|tf").encode()).digest()))
 
-IDS = {"me": 0, "bot": 0}
+# Every connected person has their own Ctx (their Telegram client + settings + UI state).
+# The names user / cfg / pending / wiz / ... below are proxies to the CURRENT person's Ctx.
+_cur = contextvars.ContextVar("cur")
+
+class Ctx:
+    def __init__(self, uid, client):
+        self.uid = uid
+        self.client = client
+        self.cfg = {"running": True, "outgoing": False, "sender": True, "routes": {}}
+        self.cfg_msg_id = None
+        self.lock = asyncio.Lock()
+        self.pending, self.wiz, self.clones = {}, {}, {}
+        self.dlg = {"ts": 0, "items": [], "by": {}}
+        self.ids = {"me": 0, "bot": BOTID["id"]}
+        self.perm_cache, self.wm_cache = {}, {}
+        self.premium = False
+
+class _P:
+    def __init__(self, attr): object.__setattr__(self, "_attr", attr)
+    def _t(self): return getattr(_cur.get(), object.__getattribute__(self, "_attr"))
+    def __getattr__(self, n): return getattr(self._t(), n)
+    def __getitem__(self, k): return self._t()[k]
+    def __setitem__(self, k, v): self._t()[k] = v
+    def __delitem__(self, k): del self._t()[k]
+    def __contains__(self, k): return k in self._t()
+    def __iter__(self): return iter(self._t())
+    def __len__(self): return len(self._t())
+    def __call__(self, *a, **k): return self._t()(*a, **k)
+
+user = _P("client"); cfg = _P("cfg"); pending = _P("pending"); wiz = _P("wiz"); clones = _P("clones")
+dlg = _P("dlg"); IDS = _P("ids"); perm_cache = _P("perm_cache"); wm_cache = _P("wm_cache")
+ctxs = {}                                   # telegram user id -> Ctx (only connected people)
+reg = {"allowed": [], "allow_msg": None, "sess": {}}   # registry, stored in the OWNER's Saved Messages
+logins, last_req = {}, {}
+
+def bind(ctx, fn):
+    async def run(e):
+        tok = _cur.set(ctx)
+        try: await fn(e)
+        finally: _cur.reset(tok)
+    return run
 NEVER = {777000}   # Telegram service chat (login codes) is never forwarded
 FILTER_TYPES = ["text", "forwards", "audio", "voice", "animation", "video", "photo", "caption",
                 "sticker", "document", "polls", "reply", "urls", "hashtag"]
@@ -38,36 +81,32 @@ FILTER_NAMES = {"text": "Text", "forwards": "Forwards", "audio": "Audio", "voice
 CLEAN_TYPES = ["audio", "video", "voice", "animation", "photo", "sticker", "document", "text", "caption"]
 ROUTE_DEFAULT = {"src": [], "dst": [], "private": False, "enabled": True,
                  "white": [], "black": [], "replace": [], "delay": 0, "skip": [], "sched": "",
-                 "rmlines": [], "users": None, "wm": None, "clean": [], "topics": {}, "dst_topics": {}}
-cfg = {"running": True, "outgoing": False, "sender": True, "routes": {}}
-cfg_msg_id = None
+                 "rmlines": [], "users": None, "wm": None, "clean": [], "topics": {}, "dst_topics": {}, "footer": "", "thumb": None}
 MARK = "#TELEFEED_CFG\n"
-save_lock = asyncio.Lock()
-pending = {}
 
 # ---------------------------------------------------------------- persistence
 async def load_cfg():
-    global cfg, cfg_msg_id
+    c = _cur.get()
     async for m in user.iter_messages("me", search="#TELEFEED_CFG", limit=10):
         if m.out and (m.message or "").startswith(MARK):
             try:
                 data = json.loads(m.message[len(MARK):])
                 cfg.update(data)
                 cfg["routes"] = {k: {**json.loads(json.dumps(ROUTE_DEFAULT)), **v} for k, v in cfg["routes"].items()}
-                cfg_msg_id = m.id
+                c.cfg_msg_id = m.id
                 return
             except Exception as ex:
                 print("config load error:", ex)
 
 async def save():
-    global cfg_msg_id
-    async with save_lock:
-        text = MARK + json.dumps(cfg, separators=(",", ":"))
+    c = _cur.get()
+    async with c.lock:
+        text = MARK + json.dumps(c.cfg, separators=(",", ":"))
         try:
-            if cfg_msg_id:
-                await user.edit_message("me", cfg_msg_id, text)
+            if c.cfg_msg_id:
+                await c.client.edit_message("me", c.cfg_msg_id, text)
             else:
-                cfg_msg_id = (await user.send_message("me", text)).id
+                c.cfg_msg_id = (await c.client.send_message("me", text)).id
         except MessageNotModifiedError:
             pass
         except Exception as ex:
@@ -86,6 +125,7 @@ def msg_type(m):
 
 def match_list(text, items):
     for it in items:
+        it = it.translate(QUOTE_FIX).strip()
         if len(it) > 1 and it.startswith('"') and it.endswith('"'):
             if it[1:-1].lower() in text.lower(): return True
         else:
@@ -130,14 +170,19 @@ def passes(r, m):
     if r["black"] and match_list(text, r["black"]): return False
     return in_schedule(r["sched"])
 
+QUOTE_FIX = str.maketrans({"“": '"', "”": '"', "„": '"', "‟": '"', "«": '"', "»": '"'})
+RULE_RE = re.compile(r'^\s*"(.*?)"\s*(?:,|->|=>|→)\s*"(.*)"\s*$')
+
 def transform(r, text):
     for line in r["replace"]:
-        m = re.fullmatch(r'"(.*)","(.*)"', line.strip())
+        line = line.translate(QUOTE_FIX)
+        m = RULE_RE.match(line)
         try:
-            if m: text = text.replace(m[1], m[2])
-            elif "=" in line:
+            if m:      # simple rule  "old","new"  -> plain, case-insensitive replace
+                if m[1]: text = re.sub(re.escape(m[1]), lambda _m, rep_=m[2]: rep_, text, flags=re.I)
+            elif "=" in line:   # regex rule  pattern=replacement
                 pat, rep_ = line.rsplit("=", 1)
-                text = re.sub(pat, rep_, text)
+                text = re.sub(pat.strip(), rep_.strip(), text)
         except re.error:
             pass
     return text
@@ -163,7 +208,6 @@ def remove_lines(r, text):
     return "\n".join(keep)
 
 # ---- Selectusers
-perm_cache = {}
 async def sender_ok(r, m):
     u = r.get("users")
     if not u: return True
@@ -191,7 +235,6 @@ async def sender_ok(r, m):
     return selected if u["mode"] == "white" else not selected
 
 # ---- Watermark (needs Pillow)
-wm_cache = {}
 async def get_logo(mid):
     if mid not in wm_cache:
         m = await user.get_messages("me", ids=mid)
@@ -233,9 +276,54 @@ def apply_wm(path, wm, logo_bytes):
     return out
 
 # ---- sending
+def is_video(m): return bool(m.video) and not m.gif
+
+def is_pdf(m):
+    d = m.document
+    if not d: return False
+    name = (m.file.name or "") if m.file else ""
+    return (getattr(d, "mime_type", "") or "") == "application/pdf" or name.lower().endswith(".pdf")
+
+def make_thumb(data):
+    from PIL import Image
+    im = Image.open(io.BytesIO(data)).convert("RGB")
+    im.thumbnail((320, 320))
+    out = b""
+    for q in (90, 80, 70, 60, 50, 40):
+        buf = io.BytesIO(); im.save(buf, "JPEG", quality=q); out = buf.getvalue()
+        if len(out) <= 30000: break
+    return out
+
+async def get_thumb_path(th, tmp):
+    key = f"t{th['img']}"
+    if key not in wm_cache:
+        m = await user.get_messages("me", ids=th["img"])
+        raw = await user.download_media(m, file=bytes) if m else None
+        wm_cache[key] = await asyncio.get_running_loop().run_in_executor(None, make_thumb, raw) if raw else None
+    if not wm_cache[key]: return None
+    p = os.path.join(tmp, "thumb.jpg")
+    with open(p, "wb") as f: f.write(wm_cache[key])
+    return p
+
+def too_big(m):
+    return bool(m.file and m.file.size and m.file.size > MAX_FILE_MB * 1024 * 1024)
+
+async def send_plain(dst, f, ms, cap, tmp, extra):
+    """Send by reference; if Telegram refuses (protected chat), download -> send."""
+    ms = ms if isinstance(ms, list) else [ms]
+    try:
+        await user.send_file(dst, f, caption=cap, **extra)
+    except FloodWaitError:
+        raise
+    except Exception:
+        if any(too_big(m) for m in ms):
+            print("skipped: file larger than MAX_FILE_MB"); return
+        fs = f if isinstance(f, list) else [f]
+        paths = [x if isinstance(x, str) else await user.download_media(m, file=tmp + "/") for x, m in zip(fs, ms)]
+        await user.send_file(dst, paths if len(paths) > 1 else paths[0], caption=cap, **extra)
+
 async def send_one(dst, msgs, text, ents, r=None):
-    """By-reference re-send (no download). Watermarked images and protected-chat media are
-    downloaded into a temp folder that is deleted automatically afterwards."""
+    c = _cur.get()
     clean = set((r or {}).get("clean") or [])
     media = [m for m in msgs if (m.photo or m.document) and msg_type(m) not in clean]
     kw = {"formatting_entities": ents} if ents else {"parse_mode": None}
@@ -244,13 +332,21 @@ async def send_one(dst, msgs, text, ents, r=None):
     if not media:
         if text.strip(): await user.send_message(dst, text, **kw)
         return
+    caption, followup = text, ""
+    if len(text) > (4096 if c.premium else 1024):   # too long for a caption -> send as a separate message
+        caption, followup = "", text
+    kwc = kw if caption else {k: v for k, v in kw.items() if k != "formatting_entities"}
+    kw0 = {k: v for k, v in kwc.items() if k != "formatting_entities"}
     wm = (r or {}).get("wm")
     wm_on = bool(wm and (wm.get("text") or wm.get("img")))
     logo = await get_logo(wm["img"]) if wm_on and wm.get("img") else None
+    th = (r or {}).get("thumb")
     loop = asyncio.get_running_loop()
     with tempfile.TemporaryDirectory() as tmp:
-        files = []
+        files, want = [], []
         for m in media:
+            want.append(bool(th and th.get("img") and ((th.get("video") and is_video(m)) or (th.get("pdf") and is_pdf(m)))
+                             and not too_big(m)))
             if wm_on and is_wm_image(m):
                 try:
                     p = await user.download_media(m, file=tmp + "/")
@@ -259,16 +355,20 @@ async def send_one(dst, msgs, text, ents, r=None):
                 except Exception as ex:
                     print("watermark error:", ex)
             files.append(m.media)
-        try:
-            await user.send_file(dst, files if len(files) > 1 else files[0], caption=text, **kw)
-        except FloodWaitError:
-            raise
-        except Exception:
-            if any(m.file and m.file.size and m.file.size > MAX_FILE_MB * 1024 * 1024 for m in media):
-                print("skipped: file larger than MAX_FILE_MB"); return
-            files = [f if isinstance(f, str) else await user.download_media(m, file=tmp + "/")
-                     for f, m in zip(files, media)]
-            await user.send_file(dst, files if len(files) > 1 else files[0], caption=text, **kw)
+        tp = await get_thumb_path(th, tmp) if any(want) else None
+        if not tp: want = [False] * len(want)
+        if any(want):      # thumbnails can't be set on albums, so these items are sent one by one
+            for i, (m, f, w_) in enumerate(zip(media, files, want)):
+                cap, extra = (caption, kwc) if i == 0 else ("", kw0)
+                if w_:
+                    p = f if isinstance(f, str) else await user.download_media(m, file=tmp + "/")
+                    await user.send_file(dst, p, caption=cap, thumb=tp, attributes=m.document.attributes,
+                                         supports_streaming=is_video(m), force_document=not is_video(m), **extra)
+                else:
+                    await send_plain(dst, f, m, cap, tmp, extra)
+        else:
+            await send_plain(dst, files if len(files) > 1 else files[0], media, caption, tmp, kwc)
+        if followup: await user.send_message(dst, followup, **kw)
     # tmp folder and every file in it are gone here
 
 async def deliver(r, msgs, text0, prefix):
@@ -278,8 +378,13 @@ async def deliver(r, msgs, text0, prefix):
     has_media = any((m.photo or m.document) and msg_type(m) not in clean for m in msgs)
     body = transform(r, remove_lines(r, text0))
     if ("text" in clean and not any_media) or ("caption" in clean and any_media): body = ""
-    text = (prefix + body) if (body.strip() or has_media) else ""
-    ents = msgs[0].entities if text == text0 else None
+    base = prefix + body
+    foot = r.get("footer") or ""
+    if body.strip() or has_media:
+        text = ((base + "\n\n" + foot) if base.strip() else foot) if foot else base
+    else:
+        text = ""
+    ents = msgs[0].entities if (text and base == text0) else None    # ending text is appended, so formatting stays valid
     for dst in r["dst"]:
         for _ in range(2):
             try:
@@ -290,7 +395,6 @@ async def deliver(r, msgs, text0, prefix):
                 print("send error:", ex); break
 
 # ---- Clone (copy history oldest -> newest using the redirection's own rules)
-clones = {}
 CLONE_PAUSE = float(os.environ.get("CLONE_PAUSE", "1.5"))
 
 async def clone_send(r, msgs, st):
@@ -317,9 +421,9 @@ async def run_clone(name, start, stop):
                     await clone_send(r, buf, st); buf = []
             if buf and not st["stop"]: await clone_send(r, buf, st)
             if st["stop"]: break
-        await bot.send_message(OWNER, f"Clone '{name}' {'stopped' if st['stop'] else 'finished'}: {st['done']} messages copied.")
+        await bot.send_message(_cur.get().uid, f"Clone '{name}' {'stopped' if st['stop'] else 'finished'}: {st['done']} messages copied.")
     except Exception as ex:
-        await bot.send_message(OWNER, f"Clone '{name}' failed: {ex}")
+        await bot.send_message(_cur.get().uid, f"Clone '{name}' failed: {ex}")
     finally:
         clones.pop(name, None)
 
@@ -351,12 +455,10 @@ async def process(msgs):
         jobs.append(deliver(r, msgs, text0, prefix))
     if jobs: await asyncio.gather(*jobs)
 
-@user.on(events.NewMessage())
 async def u_msg(e):
     if e.message.grouped_id: return
     await process([e.message])
 
-@user.on(events.Album())
 async def u_album(e):
     await process(list(e.messages))
 
@@ -374,24 +476,29 @@ GUIDE = ("Quick start\n\n"
          "5) Filters: tap a type to ignore it. Delay: seconds. Scheduler: 09:00 - 21:00.\n"
          "6) Remove Lines: delete whole lines containing words.  Select Users: allow/block by ID, admins or bots.\n"
          "7) Watermark: text or logo on photos/images.  Clone: copy old messages from sources to destination.\n"
-         "8) Settings: turn forwarding ON/OFF, include your own messages, add sender names.")
+         "8) Ending Text: a footer added to every message/caption.  Thumbnail: custom cover for videos and PDFs.\n"
+         "9) Settings: turn forwarding ON/OFF, include your own messages, add sender names.")
 
 def main_menu():
     B = Button.inline
-    return [[B("Redirection", "f:redirection"), B("Transformation", "f:replace")],
+    rows = [[B("Redirection", "f:redirection"), B("Transformation", "f:replace")],
             [B("Whitelist", "f:white"), B("Blacklist", "f:black")],
             [B("Remove Lines", "f:rmlines"), B("Select Users", "f:users")],
             [B("Delay", "f:delay"), B("Filters", "f:filters")],
             [B("Scheduler", "f:sched"), B("Watermark", "f:wm")],
+            [B("Ending Text", "f:footer"), B("Thumbnail", "f:thumb")],
             [B("Clone", "f:clone"), B("Chats", "chats")],
             [B("Config", "config"), B("Settings", "settings")],
             [B("Guide", "guide")]]
+    if _cur.get().uid == OWNER: rows.insert(len(rows) - 1, [B("👥 Users (owner)", "adm:menu")])
+    return rows
 
 HOME = [Button.inline("« Menu", "home")]
 TITLES = {"redirection": "Redirection", "white": "Whitelist", "black": "Blacklist",
           "replace": "Transformation", "delay": "Delay", "filters": "Filters", "sched": "Scheduler",
           "rmlines": "Remove Lines", "users": "Select Users", "wm": "Watermark", "clone": "Clone",
-          "setup": "Settings", "edit": "Edit", "clean": "Cleaner"}
+          "setup": "Settings", "edit": "Edit", "clean": "Cleaner",
+          "footer": "Ending Text", "thumb": "Thumbnail"}
 PROMPTS = {
     ("redirection", "add"): "Send a nickname for this redirection (letters, numbers, underscore; max 20 chars).",
     ("redirection", "newroute"): "Now send:  SOURCE - DESTINATION\n\nExamples:\n123,456 - -100789\nprivate - -100789\n\nKeep spaces around the separating dash. Use the word 'private' as source for all your private chats.",
@@ -404,6 +511,10 @@ PROMPTS = {
     ("rmlines", "add"): "Send rules, one per line. A LINE of the message is deleted if it contains ALL comma-separated words of any rule.\n\nExamples:\nadvertisement          -> drop lines containing 'advertisement'\njoin, channel          -> drop lines containing both 'join' and 'channel'\nre:https?://\\S+        -> regex rule (start with re:)",
     ("users", "set"): "Send the rule, one item per line. Keywords: WHITELIST or BLACKLIST (default WHITELIST), ADMINS or BOTS (default everyone), and/or user IDs.\n\nExamples:\nADMINS\nWHITELIST\n\nBLACKLIST\n125412124, 124124124\n\nADMINS\nBLACKLIST   (block all admins)",
     ("wm", "text"): "Send the watermark text.",
+    ("footer", "set"): "Send the ending text. It is added at the end of every message and file caption.\n\nExample:\n• Sent via @YourChannel\n\n(You can change it any time.)",
+    ("thumb", "img"): "Send the thumbnail image (any picture; it is resized automatically). Photo or file both work.",
+    ("replace", "test"): "Send a sample message. I'll show exactly how it would look after your replace rules (and remove-lines rules). Send more samples, or /start to leave.",
+    ("rmlines", "test"): "Send a sample message. I'll show exactly how it would look after your rules. Send more samples, or /start to leave.",
     ("setup", "rename"): "Send the new name (letters, numbers, underscore; max 20 chars).",
     ("wm", "img"): "Send your logo as an image. Send it as a FILE (not a compressed photo) to keep transparency.",
     ("clone", "range"): "Send:  START_ID STOP_ID   (message IDs; use 0 for no limit)\n\nExamples:\n0 1000   -> first messages up to ID 1000\n5000 6500   -> from ID 5000 to 6500\n5000   -> from ID 5000 to the end",
@@ -419,8 +530,6 @@ def describe(r):
 
 PAGE = 12
 KIND_ICON = {"channel": "📢", "user": "👤", "bot": "🤖", "group": "👥", "topics": "🗂"}
-dlg = {"ts": 0, "items": [], "by": {}}
-wiz = {}
 
 def nm(i):
     x = dlg["by"].get(i)
@@ -639,7 +748,9 @@ async def route_menu(e, feat, name):
     elif feat in ("white", "black", "replace", "rmlines"):
         body = "\n".join(r[feat])[:3000] or "(empty)"
         text = f"{TITLES[feat]} for {name}:\n\n{body}"
-        rows = [[B("➕ Add rules", f"a:{feat}:{name}:add"), B("🧹 Clear", f"a:{feat}:{name}:clear")], [back]]
+        rows = [[B("➕ Add rules", f"a:{feat}:{name}:add"), B("🧹 Clear", f"a:{feat}:{name}:clear")]]
+        if feat in ("replace", "rmlines"): rows.append([B("🧪 Test on a sample", f"a:{feat}:{name}:test")])
+        rows.append([back])
     elif feat == "delay":
         text = f"Delay for {name}: {r['delay']} seconds"
         rows = [[B("Set", f"a:delay:{name}:set"), B("Remove", f"a:delay:{name}:clear")], [back]]
@@ -668,6 +779,20 @@ async def route_menu(e, feat, name):
                "Copies old messages (oldest first) from each source to the destination, applying this redirection's filters and transformations. Sources must be real chat IDs.")
         rows = [[B("▶ Clone all", f"a:clone:{name}:all"), B("🔢 Clone range", f"a:clone:{name}:range")],
                 [B("📊 Status", f"a:clone:{name}:status"), B("⏹ Stop", f"a:clone:{name}:stop")], [back]]
+    elif feat == "footer":
+        text = f"Ending text for {name}:\n\n{r.get('footer') or '(none)'}\n\nAdded at the end of every message and file caption."
+        rows = [[B("✏️ Set", f"a:footer:{name}:set"), B("🗑 Remove", f"a:footer:{name}:clear")], [back]]
+    elif feat == "thumb":
+        th = r.get("thumb")
+        tick = lambda v: "✅" if v else "☐"
+        text = (f"Thumbnail for {name}: " + (f"set | videos {'ON' if th['video'] else 'OFF'} | PDFs {'ON' if th['pdf'] else 'OFF'}" if th else "off") +
+                "\n\nA custom cover image for videos and PDFs. The file is re-uploaded to add it, so big files take longer (limit MAX_FILE_MB). "
+                "Albums with these files are sent one by one.")
+        rows = [[B("🖼 Set thumbnail", f"a:thumb:{name}:img")]]
+        if th:
+            rows.append([B(f"{tick(th['video'])} Videos", f"x:{name}:video"), B(f"{tick(th['pdf'])} PDFs", f"x:{name}:pdf")])
+            rows.append([B("🗑 Remove", f"a:thumb:{name}:clear")])
+        rows.append([back])
     elif feat == "setup":
         text = (f"Setup Menu: {name}\n{describe(r)}\nStatus: {'ON' if r['enabled'] else 'OFF'}\n\n"
                 "Redirection: change sources/destinations.\nFilters: ignore messages by type.\n"
@@ -676,6 +801,7 @@ async def route_menu(e, feat, name):
                 [B("Transformation »", f"r:replace:{name}"), B("Remove Lines »", f"r:rmlines:{name}")],
                 [B("Whitelist »", f"r:white:{name}"), B("Blacklist »", f"r:black:{name}")],
                 [B("Select Users »", f"r:users:{name}"), B("Watermark »", f"r:wm:{name}")],
+                [B("Ending Text »", f"r:footer:{name}"), B("Thumbnail »", f"r:thumb:{name}")],
                 [B("Delay »", f"r:delay:{name}"), B("Scheduler »", f"r:sched:{name}"), B("Clone »", f"r:clone:{name}")],
                 [B("⏸ Disable" if r["enabled"] else "▶ Enable", f"a:setup:{name}:toggle"),
                  B("✏️ Rename", f"a:setup:{name}:rename"), B("🗑 Delete", f"a:setup:{name}:remove")],
@@ -720,6 +846,8 @@ async def action(e, feat, name, act):
         if feat in ("white", "black", "replace", "rmlines"): r[feat] = []
         elif feat == "users": r["users"] = None
         elif feat == "wm": r["wm"] = None
+        elif feat == "footer": r["footer"] = ""
+        elif feat == "thumb": r["thumb"] = None
         elif feat == "delay": r["delay"] = 0
         elif feat == "sched": r["sched"] = ""
         await save(); return await route_menu(e, feat, name)
@@ -732,7 +860,8 @@ def settings_menu():
     onoff = lambda v: "ON" if v else "OFF"
     return [[B(f"Forwarding: {onoff(cfg['running'])}", "s:running")],
             [B(f"Forward my own messages: {onoff(cfg['outgoing'])}", "s:outgoing")],
-            [B(f"Add sender name (private chats): {onoff(cfg['sender'])}", "s:sender")], HOME]
+            [B(f"Add sender name (private chats): {onoff(cfg['sender'])}", "s:sender")]] + (
+        [[B("🔌 Disconnect my account", "disc")]] if _cur.get().uid != OWNER else []) + [HOME]
 
 def config_text():
     if not cfg["routes"]: return "No redirections configured."
@@ -752,18 +881,15 @@ async def send_chats(flt):
         else: kind = "channel"
         if flt == "all" or flt == kind:
             lines.append(f"{d.id}  {d.name}  [{kind}]")
-    if not lines: return await bot.send_message(OWNER, "No chats found.")
+    if not lines: return await bot.send_message(_cur.get().uid, "No chats found.")
     chunk = ""
     for ln in lines:
         if len(chunk) + len(ln) > 3800:
-            await bot.send_message(OWNER, chunk); chunk = ""
+            await bot.send_message(_cur.get().uid, chunk); chunk = ""
         chunk += ln + "\n"
-    if chunk: await bot.send_message(OWNER, chunk)
+    if chunk: await bot.send_message(_cur.get().uid, chunk)
 
-@bot.on(events.CallbackQuery())
-async def on_cb(e):
-    if e.sender_id != OWNER:
-        return await e.answer("Not allowed", alert=True)
+async def _on_cb(e):
     d = e.data.decode().split(":")
     k = d[0]
     try:
@@ -791,6 +917,21 @@ async def on_cb(e):
                 elif c == "faint": wm["opacity"] = max(10, wm["opacity"] - 10)
                 await save()
             await route_menu(e, "wm", d[1])
+        elif k == "adm":
+            if e.sender_id != OWNER: return await e.answer("Not allowed", alert=True)
+            await admin_cb(e, d)
+        elif k == "disc":
+            if _cur.get().uid == OWNER: return await e.answer("The owner account can't be disconnected here.", alert=True)
+            await show(e, "Disconnect your account?\n\nForwarding stops and your stored login is deleted. Your settings stay in your Saved Messages.",
+                       [[Button.inline("Yes, disconnect", "disc2")], [Button.inline("Cancel", "settings")]])
+        elif k == "disc2":
+            if _cur.get().uid != OWNER:
+                await stop_user(_cur.get().uid)
+                await show(e, "Disconnected ✅  Send /start to connect again.", None)
+        elif k == "x":
+            r = cfg["routes"].get(d[1]); th = r and r.get("thumb")
+            if th: th[d[2]] = not th[d[2]]; await save()
+            await route_menu(e, "thumb", d[1])
         elif k == "g": await wiz_cb(e, d)
         elif k == "k":
             r = cfg["routes"].get(d[1])
@@ -825,9 +966,8 @@ def parse_srcdst(t):
     if not (src or private): raise ValueError("Need at least one source")
     return src, private, dst
 
-@bot.on(events.NewMessage())
-async def on_msg(e):
-    if e.sender_id != OWNER or not e.is_private: return
+async def _on_msg(e):
+    if not e.is_private: return
     t = (e.raw_text or "").strip()
     p0 = pending.get(OWNER)
     if p0 and p0[2] == "img" and (e.photo or e.document) and not t.startswith("/"):
@@ -838,12 +978,17 @@ async def on_msg(e):
             f = io.BytesIO(data); f.name = "watermark.png"
             sm = await user.send_file("me", f, force_document=True)   # stored in Saved Messages
             r = cfg["routes"][p0[1]]
-            old = r.get("wm") or {}
-            r["wm"] = {"text": "", "img": sm.id, "pos": old.get("pos", "br"),
-                       "scale": old.get("scale", 20), "opacity": old.get("opacity", 70)}
-            wm_cache.pop(sm.id, None)
+            if p0[0] == "thumb":
+                old = r.get("thumb") or {}
+                r["thumb"] = {"img": sm.id, "video": old.get("video", True), "pdf": old.get("pdf", True)}
+                wm_cache.pop(f"t{sm.id}", None)
+            else:
+                old = r.get("wm") or {}
+                r["wm"] = {"text": "", "img": sm.id, "pos": old.get("pos", "br"),
+                           "scale": old.get("scale", 20), "opacity": old.get("opacity", 70)}
+                wm_cache.pop(sm.id, None)
             pending.pop(OWNER, None); await save()
-            await e.respond("Logo saved ✅", buttons=main_menu())
+            await e.respond("Image saved ✅", buttons=main_menu())
         except Exception as ex:
             await e.respond(f"❌ Couldn't use that image: {ex}")
         return
@@ -869,6 +1014,17 @@ async def on_msg(e):
     feat, name, act = p
     reply = "Saved ✅"
     try:
+        if act == "test" and feat in ("replace", "rmlines"):
+            rt = cfg["routes"][name]
+            out = transform(rt, remove_lines(rt, t))
+            return await e.respond("Result:\n\n" + (out if out.strip() else "(empty - nothing would be sent)") +
+                                   "\n\nSend another sample, or /start to leave.")
+        if (feat, act) == ("adm", "add"):
+            if e.sender_id != OWNER: raise ValueError("Not allowed.")
+            if not re.fullmatch(r"\d{5,15}", t): raise ValueError("Send a numeric Telegram user ID.")
+            if int(t) not in reg["allowed"] and len(reg["allowed"]) >= MAX_USERS: raise ValueError("User limit reached.")
+            await admin_allow(int(t)); pending.pop(OWNER, None)
+            return await e.respond("User added ✅", buttons=main_menu())
         if (feat, act) == ("setup", "rename"):
             if not re.fullmatch(r"[A-Za-z0-9_]{1,20}", t): raise ValueError("Letters, numbers, underscore only (max 20).")
             if t in cfg["routes"]: raise ValueError("That name already exists.")
@@ -888,6 +1044,8 @@ async def on_msg(e):
             r = cfg["routes"][name]
             if feat in ("white", "black", "replace", "rmlines"):
                 r[feat] += [ln.strip() for ln in t.splitlines() if ln.strip()]
+                if feat in ("replace", "rmlines"):
+                    reply = f"Saved ✅ ({len(r[feat])} rules). Open the menu → 🧪 Test on a sample to check them."
             elif feat == "delay":
                 r["delay"] = max(0, int(t))
             elif feat == "sched":
@@ -911,6 +1069,10 @@ async def on_msg(e):
                 old = r.get("wm") or {}
                 r["wm"] = {"text": t, "img": 0, "pos": old.get("pos", "br"),
                            "scale": old.get("scale", 20), "opacity": old.get("opacity", 70)}
+            elif feat == "thumb":
+                raise ValueError("Please send an image.")
+            elif feat == "footer":
+                r["footer"] = t
             elif feat == "clone":
                 m = re.fullmatch(r"(\d+)(?:\s+(\d+))?", t)
                 if not m: raise ValueError("Send like:  1000 5000   (start stop). Use 0 for no limit.")
@@ -923,6 +1085,248 @@ async def on_msg(e):
     except KeyError:
         pending.pop(OWNER, None); await e.respond("Redirection no longer exists.", buttons=main_menu())
 
+# ---------------------------------------------------------------- multi-user (owner-managed)
+def _uname(u):
+    return " ".join(filter(None, [getattr(u, "first_name", ""), getattr(u, "last_name", "")])) or getattr(u, "username", "") or "user"
+
+async def reg_save():
+    oc = ctxs[OWNER].client
+    text = "#TFALLOW\n" + json.dumps({"allowed": reg["allowed"]})
+    try:
+        if reg["allow_msg"]: await oc.edit_message("me", reg["allow_msg"], text)
+        else: reg["allow_msg"] = (await oc.send_message("me", text)).id
+    except MessageNotModifiedError:
+        pass
+    except Exception as ex:
+        print("registry save error:", ex)
+
+async def sess_put(uid, session):
+    oc = ctxs[OWNER].client
+    text = f"#TFU {uid} " + FERNET.encrypt(session.encode()).decode()      # encrypted at rest
+    if uid in reg["sess"]: await oc.edit_message("me", reg["sess"][uid], text)
+    else: reg["sess"][uid] = (await oc.send_message("me", text)).id
+
+async def sess_del(uid):
+    mid = reg["sess"].pop(uid, None)
+    if mid:
+        try: await ctxs[OWNER].client.delete_messages("me", mid)
+        except Exception as ex: print("session delete error:", ex)
+
+async def make_ctx(uid, client):
+    ctx = Ctx(uid, client)
+    client.parse_mode = None
+    me = await client.get_me()
+    ctx.ids["me"] = me.id
+    ctx.premium = bool(getattr(me, "premium", False))
+    client.add_event_handler(bind(ctx, u_msg), events.NewMessage())
+    client.add_event_handler(bind(ctx, u_album), events.Album())
+    tok = _cur.set(ctx)
+    try:
+        await load_cfg()
+        await client.get_dialogs()          # cache chat entities so IDs resolve
+    finally:
+        _cur.reset(tok)
+    return ctx
+
+async def stop_user(uid):
+    c = ctxs.pop(uid, None)
+    await sess_del(uid)
+    if c:
+        for st in c.clones.values(): st["stop"] = True
+        try: await c.client.log_out()
+        except Exception:
+            try: await c.client.disconnect()
+            except Exception: pass
+
+async def admin_allow(uid):
+    if uid not in reg["allowed"]: reg["allowed"].append(uid)
+    await reg_save()
+    try:
+        await bot.send_message(uid, "✅ You've been approved!\nTap below to connect your Telegram account.",
+                               buttons=[[Button.inline("📱 Connect account", "conn")]])
+    except Exception:
+        pass
+
+async def admin_remove(uid):
+    if uid == OWNER: return
+    reg["allowed"] = [x for x in reg["allowed"] if x != uid]
+    await reg_save(); await stop_user(uid)
+    try: await bot.send_message(uid, "Your access to this bot was removed by the owner.")
+    except Exception: pass
+
+async def admin_cb(e, d):
+    B = Button.inline; act = d[1]
+    if act == "menu":
+        pending.pop(OWNER, None)
+        rows = [[B("➕ Add user by ID", "adm:add")]]
+        for uid in reg["allowed"]:
+            rows.append([B(f"{'🟢' if uid in ctxs else '⚪'} {uid}", f"adm:u:{uid}")])
+        rows.append(HOME)
+        return await show(e, f"Users (owner only)\nAllowed: {len(reg['allowed'])} / {MAX_USERS}   🟢 connected  ⚪ not connected yet\n\n"
+                             "People who open the bot can request access; you get an Approve / Deny message here.", rows)
+    if act == "add":
+        pending[OWNER] = ("adm", "", "add")
+        return await show(e, "Send the numeric Telegram user ID to allow.", [[B("Cancel", "adm:menu")]])
+    if act == "u":
+        uid = int(d[2]); c = ctxs.get(uid)
+        text = f"User {uid}\nStatus: {'connected' if c else 'not connected yet'}"
+        if c: text += f"\nRedirections: {len(c.cfg['routes'])} | forwarding {'ON' if c.cfg['running'] else 'OFF'}"
+        text += "\n\nYou can see that a user exists and remove them. Their chats and settings stay private to them."
+        return await show(e, text, [[B("🗑 Remove user", f"adm:rm:{uid}")], [B("« Back", "adm:menu")]])
+    if act == "rm":
+        await admin_remove(int(d[2])); return await admin_cb(e, ["adm", "menu"])
+    if act == "ok":
+        uid = int(d[2])
+        if uid not in reg["allowed"] and len(reg["allowed"]) >= MAX_USERS:
+            return await e.answer("User limit reached", alert=True)
+        await admin_allow(uid)
+        return await show(e, f"✅ Approved {uid}", [[B("👥 Users", "adm:menu")]])
+    if act == "no":
+        uid = int(d[2])
+        try: await bot.send_message(uid, "Your access request was declined.")
+        except Exception: pass
+        return await show(e, f"❌ Denied {uid}", [[B("👥 Users", "adm:menu")]])
+
+# ---- people who are not connected yet: request access + login (phone -> code -> optional 2FA)
+def unconnected_view(uid):
+    if uid in reg["allowed"]:
+        return ("Welcome! 👋\n\nThis bot forwards Telegram messages for you using your own account.\n"
+                "Connect your account to get started. Your login is stored encrypted on the owner's server.",
+                [[Button.inline("📱 Connect account", "conn")]])
+    return ("🔒 This bot is private.\nAsk the owner for access.", [[Button.inline("🙋 Request access", "req")]])
+
+async def login_cleanup(uid):
+    lg = logins.pop(uid, None)
+    if lg and lg.get("client"):
+        try: await lg["client"].disconnect()
+        except Exception: pass
+
+async def unconnected_cb(e):
+    uid = e.sender_id; d = e.data.decode()
+    try:
+        if d == "req":
+            if uid in reg["allowed"]: return await e.answer("You're already approved. Tap Connect account.", alert=True)
+            if time.time() - last_req.get(uid, 0) < 600: return await e.answer("Request already sent. Please wait.", alert=True)
+            last_req[uid] = time.time()
+            who = await e.get_sender()
+            await bot.send_message(OWNER, f"Access request\n{_uname(who)} (id {uid})" + (f" @{who.username}" if getattr(who, "username", None) else ""),
+                                   buttons=[[Button.inline("✅ Approve", f"adm:ok:{uid}"), Button.inline("❌ Deny", f"adm:no:{uid}")]])
+            return await e.edit("Request sent to the owner. You'll be notified here.")
+        if d == "conn":
+            if uid not in reg["allowed"]: return await e.answer("Not authorised", alert=True)
+            if len(ctxs) - 1 >= MAX_USERS: return await e.answer("User limit reached", alert=True)
+            await login_cleanup(uid)
+            logins[uid] = {"step": "phone"}
+            return await e.edit("Send your phone number with country code, e.g. +919876543210",
+                                buttons=[[Button.inline("Cancel", "cancel_login")]])
+        if d == "cancel_login": await login_cleanup(uid)
+        text, rows = unconnected_view(uid)
+        await e.edit(text, buttons=rows)
+    except MessageNotModifiedError:
+        pass
+    except Exception as ex:
+        print("unconnected cb error:", ex)
+    try: await e.answer()
+    except Exception: pass
+
+async def unconnected_msg(e):
+    uid = e.sender_id; t = (e.raw_text or "").strip(); lg = logins.get(uid)
+    cancel = [[Button.inline("Cancel", "cancel_login")]]
+    if t.startswith("/") or not lg:
+        if lg: await login_cleanup(uid)
+        text, rows = unconnected_view(uid)
+        return await e.respond(text, buttons=rows)
+    try:
+        if lg["step"] == "phone":
+            phone = re.sub(r"[\s\-()]", "", t)
+            if not re.fullmatch(r"\+?\d{8,15}", phone):
+                return await e.respond("That doesn't look like a phone number. Example: +919876543210", buttons=cancel)
+            phone = phone if phone.startswith("+") else "+" + phone
+            c = TelegramClient(StringSession(), API_ID, API_HASH)
+            await c.connect()
+            sent = await c.send_code_request(phone)
+            lg.update(step="code", client=c, phone=phone, hash=sent.phone_code_hash)
+            return await e.respond("Telegram sent you a login code.\n\nSend it with  aa  in front, e.g.  aa12345\n"
+                                   "(Telegram cancels codes that are sent in plain text.)", buttons=cancel)
+        if lg["step"] == "code":
+            code = re.sub(r"\D", "", t[2:] if t.lower().startswith("aa") else t)
+            try: await e.delete()
+            except Exception: pass
+            try:
+                await lg["client"].sign_in(lg["phone"], code, phone_code_hash=lg["hash"])
+            except SessionPasswordNeededError:
+                lg["step"] = "pwd"
+                return await e.respond("Two-step verification is on. Send your password.", buttons=cancel)
+        elif lg["step"] == "pwd":
+            try: await e.delete()
+            except Exception: pass
+            await lg["client"].sign_in(password=t)
+        client = lg["client"]; logins.pop(uid, None)
+        await sess_put(uid, client.session.save())
+        ctxs[uid] = await make_ctx(uid, client)
+        try: await bot.send_message(OWNER, f"✅ User {uid} connected their account.")
+        except Exception: pass
+        tok = _cur.set(ctxs[uid])
+        try: menu = main_menu()
+        finally: _cur.reset(tok)
+        await e.respond("Connected ✅  Use the menu to set up your forwarding.", buttons=menu)
+    except PhoneCodeInvalidError:
+        await e.respond("❌ Wrong code. Try again (with aa in front).", buttons=cancel)
+    except PhoneCodeExpiredError:
+        await login_cleanup(uid)
+        await e.respond("❌ The code expired. Tap Connect account to start again.", buttons=unconnected_view(uid)[1])
+    except PhoneNumberInvalidError:
+        await e.respond("❌ Invalid phone number.", buttons=cancel)
+    except Exception as ex:
+        if lg.get("step") == "pwd":
+            return await e.respond(f"❌ {ex}\nTry the password again.", buttons=cancel)
+        await login_cleanup(uid)
+        await e.respond(f"❌ Login failed: {ex}", buttons=unconnected_view(uid)[1])
+
+@bot.on(events.CallbackQuery())
+async def on_cb(e):
+    ctx = ctxs.get(e.sender_id)
+    if not ctx: return await unconnected_cb(e)
+    tok = _cur.set(ctx)
+    try: await _on_cb(e)
+    finally: _cur.reset(tok)
+
+@bot.on(events.NewMessage())
+async def on_msg(e):
+    if not e.is_private: return
+    ctx = ctxs.get(e.sender_id)
+    if not ctx: return await unconnected_msg(e)
+    tok = _cur.set(ctx)
+    try: await _on_msg(e)
+    finally: _cur.reset(tok)
+
+async def restore_users():
+    oc = ctxs[OWNER].client
+    async for m in oc.iter_messages("me", search="#TFALLOW", limit=5):
+        if m.out and (m.message or "").startswith("#TFALLOW\n"):
+            try:
+                reg["allowed"] = list(json.loads(m.message[len("#TFALLOW\n"):]).get("allowed", []))
+                reg["allow_msg"] = m.id
+                break
+            except Exception as ex:
+                print("registry load error:", ex)
+    async for m in oc.iter_messages("me", search="#TFU", limit=300):
+        if not (m.out and (m.message or "").startswith("#TFU ")): continue
+        try:
+            _, uid, tok = m.message.split(" ", 2); uid = int(uid)
+            if uid in ctxs or len(ctxs) - 1 >= MAX_USERS: continue
+            c = TelegramClient(StringSession(FERNET.decrypt(tok.encode()).decode()), API_ID, API_HASH)
+            await c.connect()
+            if not await c.is_user_authorized():
+                await c.disconnect()
+                await bot.send_message(OWNER, f"⚠️ User {uid}'s login is no longer valid. They need to reconnect.")
+                continue
+            reg["sess"][uid] = m.id
+            if uid not in reg["allowed"]: reg["allowed"].append(uid)
+            ctxs[uid] = await make_ctx(uid, c)
+        except Exception as ex:
+            print("restore user error:", ex)
+
 # ---------------------------------------------------------------- Render health endpoint + startup
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -933,15 +1337,15 @@ async def main():
     global OWNER
     threading.Thread(target=lambda: HTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), H).serve_forever(),
                      daemon=True).start()
-    await user.start()
+    owner_client = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
+    await owner_client.start()
     await bot.start(bot_token=BOT_TOKEN)
-    IDS["me"] = (await user.get_me()).id
-    IDS["bot"] = (await bot.get_me()).id
-    OWNER = OWNER or IDS["me"]
-    await load_cfg()
-    await user.get_dialogs()          # cache chat entities so IDs resolve
-    print("Running. Open your control bot and send /start")
-    await asyncio.gather(user.run_until_disconnected(), bot.run_until_disconnected())
+    BOTID["id"] = (await bot.get_me()).id
+    OWNER = OWNER or (await owner_client.get_me()).id
+    ctxs[OWNER] = await make_ctx(OWNER, owner_client)
+    await restore_users()
+    print(f"Running with {len(ctxs)} account(s). Open your control bot and send /start")
+    await asyncio.gather(owner_client.run_until_disconnected(), bot.run_until_disconnected())
 
 if __name__ == "__main__":
     LOOP.run_until_complete(main())
