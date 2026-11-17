@@ -1,0 +1,15 @@
+services:
+  - type: worker          # change to "web" for the free tier (needs a pinger)
+    name: telegram-forwarder
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    envVars:
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      - key: SESSION_STRING
+        sync: false
+      - key: BOT_TOKEN
+        sync: false
