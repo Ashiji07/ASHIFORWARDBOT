@@ -20,6 +20,9 @@ MAX_FILE_MB = int(os.environ.get("MAX_FILE_MB", "200"))
 TZ_NAME = os.environ.get("TZ_NAME", "Asia/Kolkata")
 TZ = ZoneInfo(TZ_NAME)
 
+LOOP = asyncio.new_event_loop()          # Python 3.14+ no longer creates one automatically
+asyncio.set_event_loop(LOOP)
+
 user = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
 bot = TelegramClient(StringSession(), API_ID, API_HASH)
 user.parse_mode = None
@@ -666,4 +669,4 @@ async def main():
     await asyncio.gather(user.run_until_disconnected(), bot.run_until_disconnected())
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    LOOP.run_until_complete(main())
