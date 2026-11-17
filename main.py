@@ -38,7 +38,7 @@ FILTER_NAMES = {"text": "Text", "forwards": "Forwards", "audio": "Audio", "voice
 CLEAN_TYPES = ["audio", "video", "voice", "animation", "photo", "sticker", "document", "text", "caption"]
 ROUTE_DEFAULT = {"src": [], "dst": [], "private": False, "enabled": True,
                  "white": [], "black": [], "replace": [], "delay": 0, "skip": [], "sched": "",
-                 "rmlines": [], "users": None, "wm": None, "clean": []}
+                 "rmlines": [], "users": None, "wm": None, "clean": [], "topics": {}, "dst_topics": {}}
 cfg = {"running": True, "outgoing": False, "sender": True, "routes": {}}
 cfg_msg_id = None
 MARK = "#TELEFEED_CFG\n"
@@ -116,9 +116,16 @@ def tags_of(m):
     if re.search(r"(?<!\w)#\w", txt): t.add("hashtag")
     return t
 
+def topic_of(m):
+    rt = m.reply_to
+    if not rt or not getattr(rt, "forum_topic", False): return 1      # General topic
+    return getattr(rt, "reply_to_top_id", None) or rt.reply_to_msg_id
+
 def passes(r, m):
     text = m.message or ""
     if set(r["skip"]) & tags_of(m): return False
+    wanted = (r.get("topics") or {}).get(str(m.chat_id))
+    if wanted and topic_of(m) not in wanted: return False
     if r["white"] and not match_list(text, r["white"]): return False
     if r["black"] and match_list(text, r["black"]): return False
     return in_schedule(r["sched"])
@@ -232,6 +239,8 @@ async def send_one(dst, msgs, text, ents, r=None):
     clean = set((r or {}).get("clean") or [])
     media = [m for m in msgs if (m.photo or m.document) and msg_type(m) not in clean]
     kw = {"formatting_entities": ents} if ents else {"parse_mode": None}
+    dtopic = ((r or {}).get("dst_topics") or {}).get(str(dst))
+    if dtopic and dtopic > 1: kw["reply_to"] = dtopic          # post inside that forum topic
     if not media:
         if text.strip(): await user.send_message(dst, text, **kw)
         return
@@ -405,8 +414,8 @@ async def show(e, text, buttons=None):
     except MessageNotModifiedError: pass
 
 def describe(r):
-    src = (["ALL PRIVATE CHATS"] if r["private"] else []) + [nm(x) for x in r["src"]]
-    return f"From: {', '.join(src) or '-'}\nTo: {', '.join(nm(x) for x in r['dst']) or '-'}"
+    src = (["ALL PRIVATE CHATS"] if r["private"] else []) + [nm(x) + (f" [{len(r['topics'][str(x)])} topics]" if r.get("topics", {}).get(str(x)) else "") for x in r["src"]]
+    return f"From: {', '.join(src) or '-'}\nTo: {', '.join(nm(x) + (f" [topic {r['dst_topics'][str(x)]}]" if r.get('dst_topics', {}).get(str(x)) else '') for x in r['dst']) or '-'}"
 
 PAGE = 12
 KIND_ICON = {"channel": "📢", "user": "👤", "bot": "🤖", "group": "👥", "topics": "🗂"}
@@ -436,6 +445,12 @@ async def load_dialogs(force=False):
         dlg["by"] = {i: (n, k) for i, n, k in items}
         dlg["ts"] = time.time()
 
+async def get_topics(cid):
+    from telethon.tl.functions.channels import GetForumTopicsRequest
+    ent = await user.get_input_entity(cid)
+    res = await user(GetForumTopicsRequest(channel=ent, offset_date=None, offset_id=0, offset_topic=0, limit=100))
+    return [(t.id, t.title) for t in res.topics if hasattr(t, "title")]
+
 def next_name():
     n = 1
     while f"guided_setup_{n}" in cfg["routes"]: n += 1
@@ -446,7 +461,10 @@ def wiz_start(name=None):
     r = cfg["routes"].get(name) if name else None
     wiz[OWNER] = {"name": name if r else next_name(), "step": "src",
                   "src": list(r["src"]) if r else [], "private": bool(r and r["private"]),
-                  "dst": list(r["dst"]) if r else [], "view": None, "page": 0, "items": []}
+                  "dst": list(r["dst"]) if r else [], "view": None, "page": 0, "items": [],
+                  "tfilter": {int(k): list(v) for k, v in (r or {}).get("topics", {}).items()},
+                  "dtopic": {int(k): v for k, v in (r or {}).get("dst_topics", {}).items()},
+                  "tpick": None, "tprev": None}
 
 def set_view(w, kind=None, names=None):
     if kind:
@@ -464,7 +482,26 @@ def build_screen(w):
         srcs = (["All private chats"] if w["private"] else []) + [cname(i) for i in w["src"]]
         head = ("Select Destination Chat\n\nSelect the destination to forward TO.\n"
                 "Messages from your source will be sent here.\n\nSource: " + ", ".join(srcs))
-    chosen = (["📥 All private chats"] if step == "src" and w["private"] else []) + [cname(i) for i in sel]
+    def _lab(i):
+        extra = ""
+        if step == "src" and w["tfilter"].get(i): extra = f" — {len(w['tfilter'][i])} topic(s)"
+        if step == "dst" and w["dtopic"].get(i): extra = f" — topic {w['dtopic'][i]}"
+        return cname(i) + extra
+    chosen = (["📥 All private chats"] if step == "src" and w["private"] else []) + [_lab(i) for i in sel]
+    if w["view"] == "topics" and w.get("tpick"):
+        tp = w["tpick"]
+        cn = dlg["by"].get(tp["chat"], (str(tp["chat"]),))[0]
+        text = f"Topics in {cn}\n\n" + ("Select topics to include:\n(Select none to include every topic.)" if step == "src"
+                                         else "Select the topic to send into:")
+        rows, row = [], []
+        for idx, (tid, title) in enumerate(tp["topics"]):
+            mark = "✅ " if step == "src" and tid in tp["sel"] else ""
+            row.append(B(mark + title[:26], f"g:top:{idx}"))
+            if len(row) == 2: rows.append(row); row = []
+        if row: rows.append(row)
+        rows.append([B("✅ Done" if step == "src" else "📌 Whole group (General)", "g:tdone")])
+        rows.append([B("« Go back", "g:tback")])
+        return text, rows
     sel_txt = (f"\n\nSelected ({len(chosen)}):\n" + "\n".join("• " + c for c in chosen)) if chosen else ""
     if w["view"]:
         items = w["items"]
@@ -512,8 +549,43 @@ async def wiz_cb(e, d):
     elif act == "tog":
         i = w["page"] * PAGE + int(d[2])
         if i < len(w["items"]):
-            cid = w["items"][i][0]; lst = w[w["step"]]
-            lst.remove(cid) if cid in lst else lst.append(cid)
+            cid, _, kind = w["items"][i]; lst = w[w["step"]]
+            if cid in lst:
+                lst.remove(cid); w["tfilter"].pop(cid, None); w["dtopic"].pop(cid, None)
+            elif kind == "topics":
+                try: tps = await get_topics(cid)
+                except Exception as ex:
+                    print("topics error:", ex); tps = []
+                if tps:
+                    w["tpick"] = {"chat": cid, "topics": tps[:60], "sel": set(w["tfilter"].get(cid, []))}
+                    w["tprev"] = w["view"]; w["view"] = "topics"
+                else:
+                    lst.append(cid)
+            else:
+                lst.append(cid)
+    elif act in ("top", "tdone", "tback"):
+        tp = w.get("tpick")
+        if not tp:
+            w["view"] = None
+        elif act == "top":
+            tid = tp["topics"][int(d[2])][0]
+            if w["step"] == "src":
+                tp["sel"].symmetric_difference_update({tid})
+            else:
+                if tp["chat"] not in w["dst"]: w["dst"].append(tp["chat"])
+                w["dtopic"][tp["chat"]] = tid
+                w["view"] = w["tprev"]; w["tpick"] = None
+        elif act == "tdone":
+            cid = tp["chat"]
+            if cid not in w[w["step"]]: w[w["step"]].append(cid)
+            if w["step"] == "src":
+                if tp["sel"]: w["tfilter"][cid] = sorted(tp["sel"])
+                else: w["tfilter"].pop(cid, None)
+            else:
+                w["dtopic"].pop(cid, None)
+            w["view"] = w["tprev"]; w["tpick"] = None
+        else:
+            w["view"] = w["tprev"]; w["tpick"] = None
     elif act == "priv": w["private"] = not w["private"]
     elif act == "home": w["view"] = None
     elif act == "refresh":
@@ -532,6 +604,8 @@ async def wiz_cb(e, d):
         if set(w["dst"]) & set(w["src"]): return await e.answer("A chat can't be both source and destination", alert=True)
         r = cfg["routes"].setdefault(w["name"], json.loads(json.dumps(ROUTE_DEFAULT)))
         r["src"], r["private"], r["dst"] = list(w["src"]), w["private"], list(w["dst"])
+        r["topics"] = {str(k): v for k, v in w["tfilter"].items() if k in w["src"]}
+        r["dst_topics"] = {str(k): v for k, v in w["dtopic"].items() if k in w["dst"]}
         wiz.pop(OWNER, None); await save()
         return await show(e, f"✅ Redirection '{w['name']}' saved.\n{describe(r)}\n\nOpen its setup menu to add filters, cleaner, transformations, watermark and more.",
                           [[Button.inline("⚙ Setup menu", f"r:setup:{w['name']}")], HOME])
