@@ -4,7 +4,7 @@ Telegram self-forwarder + control bot.
 - A private control bot (BOT_TOKEN) gives you a TeleFeed-style button menu to configure everything.
 - Config is saved inside your Saved Messages, so Render's wiped disk doesn't matter.
 """
-import asyncio, base64, contextvars, datetime, hashlib, io, json, os, re, tempfile, threading, time
+import asyncio, base64, contextvars, datetime, hashlib, io, json, os, re, signal, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from zoneinfo import ZoneInfo
 from telethon import TelegramClient, events, Button
@@ -29,6 +29,7 @@ bot = TelegramClient(StringSession(), API_ID, API_HASH)
 bot.parse_mode = None
 BOTID = {"id": 0}
 MAX_USERS = int(os.environ.get("MAX_USERS", "10"))
+START_DELAY = int(os.environ.get("START_DELAY", "25"))   # lets an old instance shut down before we connect
 FERNET = Fernet(base64.urlsafe_b64encode(hashlib.sha256(((os.environ.get("ENC_SECRET") or BOT_TOKEN) + "|tf").encode()).digest()))
 
 # Every connected person has their own Ctx (their Telegram client + settings + UI state).
@@ -172,17 +173,48 @@ def passes(r, m):
 
 QUOTE_FIX = str.maketrans({"“": '"', "”": '"', "„": '"', "‟": '"', "«": '"', "»": '"'})
 RULE_RE = re.compile(r'^\s*"(.*?)"\s*(?:,|->|=>|→)\s*"(.*)"\s*$')
+ARROW_RE = re.compile(r"\s*(?:->|=>|→)\s*")
+RULE_HELP = ('Use exactly one of these shapes:\n"old","new"\n"old","" (delete)\npattern=replacement (regex)\n\n'
+             'Example:\n"Maverick","@Ashiji_07"\n\nSend only the rule - no notes after it.')
+
+def parse_rule(line):
+    """-> ("simple", old, new) | ("regex", pattern, replacement) | None (unreadable)."""
+    line = line.translate(QUOTE_FIX).strip()
+    m = RULE_RE.match(line)
+    if m: return ("simple", m[1], m[2]) if m[1] else None
+    if ARROW_RE.search(line):                       # old -> new   (quotes optional)
+        old, new = ARROW_RE.split(line, 1)
+        if "," in old and '"' not in line: return None   # looks like  old,new -> some note  (a mistake)
+        old, new = old.strip().strip('"'), new.strip().strip('"')
+        return ("simple", old, new) if old else None
+    if "=" in line:                                  # regex rule
+        pat, rep_ = line.rsplit("=", 1)
+        try: re.compile(pat.strip())
+        except re.error: return None
+        return ("regex", pat.strip(), rep_.strip()) if pat.strip() else None
+    if "," in line and '"' not in line and line.count(",") == 1:   # old,new
+        old, new = (x.strip() for x in line.split(","))
+        return ("simple", old, new) if old else None
+    return None
+
+def rules_summary(lines):
+    out = []
+    for ln in lines:
+        p = parse_rule(ln)
+        if p is None: out.append(f"⚠️ ignored (unreadable): {ln}")
+        elif p[0] == "simple": out.append(f"• \"{p[1]}\" → \"{p[2]}\"" if p[2] else f"• delete \"{p[1]}\"")
+        else: out.append(f"• regex {p[1]} → {p[2] or '(nothing)'}")
+    return "\n".join(out)
 
 def transform(r, text):
     for line in r["replace"]:
-        line = line.translate(QUOTE_FIX)
-        m = RULE_RE.match(line)
+        p = parse_rule(line)
+        if not p: continue
         try:
-            if m:      # simple rule  "old","new"  -> plain, case-insensitive replace
-                if m[1]: text = re.sub(re.escape(m[1]), lambda _m, rep_=m[2]: rep_, text, flags=re.I)
-            elif "=" in line:   # regex rule  pattern=replacement
-                pat, rep_ = line.rsplit("=", 1)
-                text = re.sub(pat.strip(), rep_.strip(), text)
+            if p[0] == "simple":   # plain, case-insensitive
+                text = re.sub(re.escape(p[1]), lambda _m, rep_=p[2]: rep_, text, flags=re.I)
+            else:
+                text = re.sub(p[1], p[2], text)
         except re.error:
             pass
     return text
@@ -503,12 +535,12 @@ PROMPTS = {
     ("redirection", "add"): "Send a nickname for this redirection (letters, numbers, underscore; max 20 chars).",
     ("redirection", "newroute"): "Now send:  SOURCE - DESTINATION\n\nExamples:\n123,456 - -100789\nprivate - -100789\n\nKeep spaces around the separating dash. Use the word 'private' as source for all your private chats.",
     ("redirection", "change"): "Send the new:  SOURCE - DESTINATION\n\nExample:\n-100111,-100222 - -100333\nprivate - -100333",
-    ("white", "add"): "Send rules, one per line. Only messages matching at least one are forwarded.\n\n\"sale\"  -> contains 'sale'\n@\\S+   -> regex",
-    ("black", "add"): "Send rules, one per line. Messages matching any are ignored.\n\n\"spam\"  -> contains 'spam'\n(telegram\\.me|t\\.me)/\\w+   -> regex",
-    ("replace", "add"): "Send rules, one per line.\n\n\"red\",\"blue\"   -> replace text\n\"red\",\"\"        -> remove text\n(@|www|https?)\\S+=@mychannel   -> regex",
+    ("white", "add"): 'Send rules, one per line. Only messages that match at least one rule are forwarded.\n\nExample (contains the word sale):\n"sale"\n\nExample (regex, any @mention):\n@\\S+\n\nSend ONLY the rule lines - no notes or arrows after them.',
+    ("black", "add"): 'Send rules, one per line. Messages that match any rule are ignored.\n\nExample (contains the word spam):\n"spam"\n\nExample (regex, telegram links):\n(telegram\\.me|t\\.me)/\\w+\n\nSend ONLY the rule lines - no notes or arrows after them.',
+    ("replace", "add"): 'Send one rule per line, in exactly this shape:\n\nReplace a word:\n"red","blue"\n\nDelete a word:\n"red",""\n\nYour own example:\n"Maverick","@Ashiji_07"\n\nAdvanced (regex, pattern=replacement):\n(@|www|https?)\\S+=@mychannel\n\nSend ONLY the rule lines - do not add notes like "-> replace text". The match ignores capital letters.',
     ("delay", "set"): "Send the delay in seconds (e.g. 30).",
     ("sched", "set"): f"Send the active window, e.g.  09:00 - 21:00   (timezone {TZ_NAME}).",
-    ("rmlines", "add"): "Send rules, one per line. A LINE of the message is deleted if it contains ALL comma-separated words of any rule.\n\nExamples:\nadvertisement          -> drop lines containing 'advertisement'\njoin, channel          -> drop lines containing both 'join' and 'channel'\nre:https?://\\S+        -> regex rule (start with re:)",
+    ("rmlines", "add"): 'Send rules, one per line. A LINE of the message is deleted if it contains ALL the comma-separated words of a rule.\n\nDrop lines containing "advertisement":\nadvertisement\n\nDrop lines containing both "join" and "channel":\njoin, channel\n\nRegex rule (start with re:):\nre:https?://\\S+\n\nSend ONLY the rule lines - no notes or arrows after them.',
     ("users", "set"): "Send the rule, one item per line. Keywords: WHITELIST or BLACKLIST (default WHITELIST), ADMINS or BOTS (default everyone), and/or user IDs.\n\nExamples:\nADMINS\nWHITELIST\n\nBLACKLIST\n125412124, 124124124\n\nADMINS\nBLACKLIST   (block all admins)",
     ("wm", "text"): "Send the watermark text.",
     ("footer", "set"): "Send the ending text. It is added at the end of every message and file caption.\n\nExample:\n• Sent via @YourChannel\n\n(You can change it any time.)",
@@ -746,7 +778,7 @@ async def route_menu(e, feat, name):
         rows = [[B("⏯ Turn " + ("OFF" if r["enabled"] else "ON"), f"a:redirection:{name}:toggle")],
                 [B("✏️ Change source/dest", f"a:redirection:{name}:change"), B("🗑 Remove", f"a:redirection:{name}:remove")], [back]]
     elif feat in ("white", "black", "replace", "rmlines"):
-        body = "\n".join(r[feat])[:3000] or "(empty)"
+        body = (rules_summary(r[feat]) if feat == "replace" else "\n".join(r[feat]))[:3000] or "(empty)"
         text = f"{TITLES[feat]} for {name}:\n\n{body}"
         rows = [[B("➕ Add rules", f"a:{feat}:{name}:add"), B("🧹 Clear", f"a:{feat}:{name}:clear")]]
         if feat in ("replace", "rmlines"): rows.append([B("🧪 Test on a sample", f"a:{feat}:{name}:test")])
@@ -1017,7 +1049,10 @@ async def _on_msg(e):
         if act == "test" and feat in ("replace", "rmlines"):
             rt = cfg["routes"][name]
             out = transform(rt, remove_lines(rt, t))
-            return await e.respond("Result:\n\n" + (out if out.strip() else "(empty - nothing would be sent)") +
+            hint = ""
+            if out == t and (rt["replace"] or rt["rmlines"]):
+                hint = "\n\nNo rule changed this sample. Your replace rules are read as:\n" + (rules_summary(rt["replace"]) or "(none)")
+            return await e.respond("Result:\n\n" + (out if out.strip() else "(empty - nothing would be sent)") + hint +
                                    "\n\nSend another sample, or /start to leave.")
         if (feat, act) == ("adm", "add"):
             if e.sender_id != OWNER: raise ValueError("Not allowed.")
@@ -1043,9 +1078,19 @@ async def _on_msg(e):
         else:
             r = cfg["routes"][name]
             if feat in ("white", "black", "replace", "rmlines"):
-                r[feat] += [ln.strip() for ln in t.splitlines() if ln.strip()]
-                if feat in ("replace", "rmlines"):
-                    reply = f"Saved ✅ ({len(r[feat])} rules). Open the menu → 🧪 Test on a sample to check them."
+                new = [ln.strip() for ln in t.splitlines() if ln.strip()]
+                if feat == "replace":
+                    bad = [ln for ln in new if parse_rule(ln) is None]
+                    if bad: raise ValueError("I couldn't read this rule:\n" + "\n".join(bad) + "\n\n" + RULE_HELP)
+                else:
+                    arrows = [ln for ln in new if ARROW_RE.search(ln) and not ln.lower().startswith("re:")]
+                    if arrows:
+                        raise ValueError("These lines contain an arrow (->). Send only the rule itself, with no explanation after it:\n" + "\n".join(arrows))
+                r[feat] += new
+                if feat == "replace":
+                    reply = "Saved ✅  I read your rule(s) as:\n" + rules_summary(new) + "\n\nOpen the menu → 🧪 Test on a sample to check them."
+                elif feat == "rmlines":
+                    reply = f"Saved ✅ ({len(new)} rule(s)). Open the menu → 🧪 Test on a sample to check them."
             elif feat == "delay":
                 r["delay"] = max(0, int(t))
             elif feat == "sched":
@@ -1326,6 +1371,9 @@ async def restore_users():
             ctxs[uid] = await make_ctx(uid, c)
         except Exception as ex:
             print("restore user error:", ex)
+            if "AuthKey" in type(ex).__name__:
+                try: await bot.send_message(OWNER, "⚠️ One user's saved login was invalidated by Telegram (used from two places at once). They need to reconnect.")
+                except Exception: pass
 
 # ---------------------------------------------------------------- Render health endpoint + startup
 class H(BaseHTTPRequestHandler):
@@ -1333,12 +1381,35 @@ class H(BaseHTTPRequestHandler):
         self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
     def log_message(self, *a): pass
 
+async def shutdown():
+    """On SIGTERM (Render redeploy) disconnect cleanly so the next instance can take over the session."""
+    print("Shutting down...")
+    for c in list(ctxs.values()):
+        try: await c.client.disconnect()
+        except Exception: pass
+    try: await bot.disconnect()
+    except Exception: pass
+    os._exit(0)
+
 async def main():
     global OWNER
+    from telethon.errors import AuthKeyDuplicatedError
     threading.Thread(target=lambda: HTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), H).serve_forever(),
                      daemon=True).start()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try: LOOP.add_signal_handler(sig, lambda: asyncio.ensure_future(shutdown()))
+        except NotImplementedError: pass
+    if START_DELAY:
+        print(f"Waiting {START_DELAY}s so any older instance can disconnect first...")
+        await asyncio.sleep(START_DELAY)
     owner_client = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
-    await owner_client.start()
+    try:
+        await owner_client.start()
+    except AuthKeyDuplicatedError:
+        print("\n*** SESSION_STRING IS DEAD: Telegram saw it used from two IPs at once. ***\n"
+              "Generate a NEW session with gen_session.py, put it in SESSION_STRING, and make sure\n"
+              "ONLY ONE copy of the bot runs (stop local copies, delete duplicate Render services).\n")
+        raise SystemExit(1)
     await bot.start(bot_token=BOT_TOKEN)
     BOTID["id"] = (await bot.get_me()).id
     OWNER = OWNER or (await owner_client.get_me()).id
