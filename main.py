@@ -18,7 +18,7 @@ API_HASH = os.environ["API_HASH"]
 SESSION = os.environ["SESSION_STRING"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 OWNER = int(os.environ.get("OWNER_ID") or 0)          # defaults to your own account id
-MAX_FILE_MB = int(os.environ.get("MAX_FILE_MB", "200"))
+MAX_FILE_MB = int(os.environ.get("MAX_FILE_MB", "2000"))
 TZ_NAME = os.environ.get("TZ_NAME", "Asia/Kolkata")
 TZ = ZoneInfo(TZ_NAME)
 
@@ -29,6 +29,7 @@ bot = TelegramClient(StringSession(), API_ID, API_HASH)
 bot.parse_mode = None
 BOTID = {"id": 0}
 MAX_USERS = int(os.environ.get("MAX_USERS", "10"))
+NOTIFY_LIMIT = int(os.environ.get("NOTIFY_LIMIT", "30"))   # skip notices per 10 minutes before they are batched
 START_DELAY = int(os.environ.get("START_DELAY", "25"))   # lets an old instance shut down before we connect
 FERNET = Fernet(base64.urlsafe_b64encode(hashlib.sha256(((os.environ.get("ENC_SECRET") or BOT_TOKEN) + "|tf").encode()).digest()))
 
@@ -162,15 +163,22 @@ def topic_of(m):
     if not rt or not getattr(rt, "forum_topic", False): return 1      # General topic
     return getattr(rt, "reply_to_top_id", None) or rt.reply_to_msg_id
 
-def passes(r, m):
+def skip_reason(r, m):
+    """None = forward it. 'silent' = skip without telling the user. Otherwise a human-readable reason."""
     text = m.message or ""
-    if set(r["skip"]) & tags_of(m): return False
+    hit = set(r["skip"]) & tags_of(m)
+    if hit: return "filter is On for: " + ", ".join(sorted(hit))
     wanted = (r.get("topics") or {}).get(str(m.chat_id))
-    if wanted and topic_of(m) not in wanted: return False
-    if r["white"] and not match_list(text, r["white"]): return False
-    if r["black"] and match_list(text, r["black"]): return False
-    return in_schedule(r["sched"])
+    if wanted and topic_of(m) not in wanted: return "silent"          # other topic of a forum group
+    if r["white"] and not match_list(text, r["white"]): return "whitelist: no rule matched this message"
+    if r["black"] and match_list(text, r["black"]): return "blacklist: a rule matched this message"
+    if not in_schedule(r["sched"]): return "outside the scheduled time window"
+    return None
 
+def passes(r, m):
+    return skip_reason(r, m) is None
+
+INVISIBLE = re.compile("[\u200b\u200e\u200f\u2060\ufeff\u00ad\u202a-\u202e\u2066-\u2069]")   # zero-width / direction marks (ZWJ kept for emoji)
 QUOTE_FIX = str.maketrans({"“": '"', "”": '"', "„": '"', "‟": '"', "«": '"', "»": '"'})
 RULE_RE = re.compile(r'^\s*"(.*?)"\s*(?:,|->|=>|→)\s*"(.*)"\s*$')
 ARROW_RE = re.compile(r"\s*(?:->|=>|→)\s*")
@@ -337,24 +345,100 @@ async def get_thumb_path(th, tmp):
     with open(p, "wb") as f: f.write(wm_cache[key])
     return p
 
+def max_mb():
+    return cfg.get("max_mb") or MAX_FILE_MB
+
 def too_big(m):
-    return bool(m.file and m.file.size and m.file.size > MAX_FILE_MB * 1024 * 1024)
+    return bool(m.file and m.file.size and m.file.size > max_mb() * 1024 * 1024)
+
+class SkipError(Exception):
+    """A message that cannot be sent on purpose (e.g. file too large to re-upload)."""
+
+async def msg_link(m):
+    """Link to a message: t.me/username/id, or t.me/c/<id>[/<topic>]/<id> for private channels and groups."""
+    try: chat = await m.get_chat()
+    except Exception: chat = None
+    cid = str(m.chat_id)
+    un = getattr(chat, "username", None)
+    topic = None
+    if cid.startswith("-100"):
+        t = topic_of(m); topic = t if t and t > 1 else None
+    mid = f"{topic}/{m.id}" if topic else f"{m.id}"
+    if un: return f"https://t.me/{un}/{mid}"
+    if cid.startswith("-100"): return f"https://t.me/c/{cid[4:]}/{mid}"
+    return None          # basic groups and private chats have no message links
+
+async def notify_skip(name, msgs, reason, dst=None, title="⚠️ Message skipped"):
+    """Tell the user which message was skipped: redirection, reason, source chat, link. Rate limited."""
+    c = _cur.get(); now = time.time(); first = msgs[0]
+    c.notes = [x for x in getattr(c, "notes", []) if now - x < 600]
+    if len(c.notes) >= NOTIFY_LIMIT:
+        c.muted = getattr(c, "muted", 0) + 1
+        if not getattr(c, "mute_told", False):
+            c.mute_told = True
+            try: await bot.send_message(c.uid, "⚠️ Many messages were skipped. Extra notices are held back for a few minutes (a count will follow).")
+            except Exception: pass
+        return
+    c.mute_told = False
+    extra = getattr(c, "muted", 0); c.muted = 0
+    c.notes.append(now)
+    try: chat = await first.get_chat()
+    except Exception: chat = None
+    src = getattr(chat, "title", None) or " ".join(filter(None, [getattr(chat, "first_name", ""), getattr(chat, "last_name", "")])) or str(first.chat_id)
+    link = await msg_link(first)
+    snippet = (first.message or "").strip().replace("\n", " ")[:80]
+    lines = [title, f"Redirection: {name or '-'}", f"Reason: {reason}", f"From: {src}"]
+    if dst is not None: lines.append(f"To: {nm(dst)}")
+    if extra: lines.append(f"ℹ️ {extra} other notice(s) were held back before this one")
+    if len(msgs) > 1: lines.append(f"Album of {len(msgs)} items (link is to the first)")
+    if snippet: lines.append(f"Message: {snippet}")
+    lines.append(f"Link: {link}" if link else "Link: not available for this chat type (message id " + str(first.id) + ")")
+    try:
+        await bot.send_message(c.uid, "\n".join(lines), buttons=[[Button.url("🔗 Open message", link)]] if link else None)
+    except Exception as ex:
+        print("notify error:", ex)
+
+async def note_big(m, name=""):
+    """A thumbnail was skipped (file above the re-upload limit) - the message itself is still forwarded."""
+    c = _cur.get()
+    if time.time() - getattr(c, "last_note", 0) < 600: return
+    c.last_note = time.time()
+    mb = (m.file.size or 0) // (1024 * 1024)
+    await notify_skip(name, [m], f"thumbnail skipped: file is {mb} MB, above your {max_mb()} MB re-upload limit "
+                                 "(message was still forwarded). Raise it in Settings → Max re-upload size.",
+                      title="⚠️ Thumbnail skipped")
+
+async def is_protected(m):
+    """True when the source chat has 'Restrict saving content' (noforwards) switched on."""
+    if getattr(m, "noforwards", False): return True
+    try: return bool(getattr(await m.get_chat(), "noforwards", False))
+    except Exception: return False
 
 async def send_plain(dst, f, ms, cap, tmp, extra):
-    """Send by reference; if Telegram refuses (protected chat), download -> send."""
+    """Send by reference. Protected source chats (or any refusal): download your copy, then upload it as your own message."""
     ms = ms if isinstance(ms, list) else [ms]
-    try:
-        await user.send_file(dst, f, caption=cap, **extra)
-    except FloodWaitError:
-        raise
-    except Exception:
-        if any(too_big(m) for m in ms):
-            print("skipped: file larger than MAX_FILE_MB"); return
-        fs = f if isinstance(f, list) else [f]
-        paths = [x if isinstance(x, str) else await user.download_media(m, file=tmp + "/") for x, m in zip(fs, ms)]
-        await user.send_file(dst, paths if len(paths) > 1 else paths[0], caption=cap, **extra)
+    prot = await is_protected(ms[0])
+    first_err = "source chat has 'Restrict saving content' ON" if prot else ""
+    if not prot:
+        try:
+            await user.send_file(dst, f, caption=cap, **extra)
+            return
+        except FloodWaitError:
+            raise
+        except Exception as ex1:
+            first_err = f"{type(ex1).__name__}: {ex1}"
+    big = [m for m in ms if too_big(m)]
+    if big:
+        raise SkipError(f"file is {(big[0].file.size or 0) // (1024 * 1024)} MB, above your {max_mb()} MB re-upload limit "
+                        f"(Settings -> Max re-upload size) and it has to be re-uploaded ({first_err})")
+    fs = f if isinstance(f, list) else [f]
+    paths = [x if isinstance(x, str) else await user.download_media(m, file=tmp + "/") for x, m in zip(fs, ms)]
+    kw2 = dict(extra)
+    if len(paths) == 1 and is_video(ms[0]):          # keep it a streamable video, not a plain file
+        kw2.update(attributes=ms[0].document.attributes, supports_streaming=True)
+    await user.send_file(dst, paths if len(paths) > 1 else paths[0], caption=cap, **kw2)
 
-async def send_one(dst, msgs, text, ents, r=None):
+async def send_one(dst, msgs, text, ents, r=None, name=""):
     c = _cur.get()
     clean = set((r or {}).get("clean") or [])
     media = [m for m in msgs if (m.photo or m.document) and msg_type(m) not in clean]
@@ -362,8 +446,10 @@ async def send_one(dst, msgs, text, ents, r=None):
     dtopic = ((r or {}).get("dst_topics") or {}).get(str(dst))
     if dtopic and dtopic > 1: kw["reply_to"] = dtopic          # post inside that forum topic
     if not media:
-        if text.strip(): await user.send_message(dst, text, **kw)
-        return
+        if text.strip():
+            await user.send_message(dst, text, **kw)
+            return True
+        return False
     caption, followup = text, ""
     if len(text) > (4096 if c.premium else 1024):   # too long for a caption -> send as a separate message
         caption, followup = "", text
@@ -377,8 +463,9 @@ async def send_one(dst, msgs, text, ents, r=None):
     with tempfile.TemporaryDirectory() as tmp:
         files, want = [], []
         for m in media:
-            want.append(bool(th and th.get("img") and ((th.get("video") and is_video(m)) or (th.get("pdf") and is_pdf(m)))
-                             and not too_big(m)))
+            wants = bool(th and th.get("img") and ((th.get("video") and is_video(m)) or (th.get("pdf") and is_pdf(m))))
+            if wants and too_big(m): await note_big(m, name)
+            want.append(wants and not too_big(m))
             if wm_on and is_wm_image(m):
                 try:
                     p = await user.download_media(m, file=tmp + "/")
@@ -402,8 +489,9 @@ async def send_one(dst, msgs, text, ents, r=None):
             await send_plain(dst, files if len(files) > 1 else files[0], media, caption, tmp, kwc)
         if followup: await user.send_message(dst, followup, **kw)
     # tmp folder and every file in it are gone here
+    return True
 
-async def deliver(r, msgs, text0, prefix):
+async def deliver(r, msgs, text0, prefix, name="", tries=2):
     if r["delay"]: await asyncio.sleep(r["delay"])
     clean = set(r.get("clean") or [])
     any_media = any(m.photo or m.document for m in msgs)
@@ -417,25 +505,60 @@ async def deliver(r, msgs, text0, prefix):
     else:
         text = ""
     ents = msgs[0].entities if (text and base == text0) else None    # ending text is appended, so formatting stays valid
+    all_ok = True
     for dst in r["dst"]:
-        for _ in range(2):
+        ok, why = False, "Telegram flood limit - could not send even after waiting"
+        for _ in range(tries):
             try:
-                await send_one(dst, msgs, text, ents, r); break
+                ok = bool(await send_one(dst, msgs, text, ents, r, name))
+                if not ok: why = ("nothing to send: no text/file left (poll, contact, location etc., or everything was "
+                                  "removed by Cleaner / Remove Lines / Transformation)")
+                break
             except FloodWaitError as ex:
                 await asyncio.sleep(ex.seconds + 1)
+            except SkipError as ex:
+                why = str(ex); break
             except Exception as ex:
-                print("send error:", ex); break
+                print("send error:", ex); why = f"send failed: {type(ex).__name__}: {ex}"; break
+        if not ok:
+            all_ok = False
+            await notify_skip(name, msgs, why, dst)
+    return all_ok
 
 # ---- Clone (copy history oldest -> newest using the redirection's own rules)
 CLONE_PAUSE = float(os.environ.get("CLONE_PAUSE", "1.5"))
 
-async def clone_send(r, msgs, st):
+async def clone_send(name, r, msgs, st):
     first = msgs[0]
     r2 = {**r, "sched": "", "delay": 0}
-    if passes(r2, first) and await sender_ok(r2, first):
-        await deliver(r2, msgs, first.message or "", "")
-        st["done"] += 1
-        await asyncio.sleep(CLONE_PAUSE)
+    try:
+        why = skip_reason(r2, first)
+        if why is None and not await sender_ok(r2, first): why = "Select Users rule: this sender is not allowed"
+        if why == "silent": return
+        if why:
+            st["skipped"].append((first.id, why, await msg_link(first)))
+            await notify_skip(name, msgs, why, title="⚠️ Clone: message skipped")
+            return
+        if await deliver(r2, msgs, first.message or "", "", name, tries=6): st["done"] += 1
+        else: st["failed"].append((first.id, "could not be sent (reason was sent as a notice)", await msg_link(first)))
+    except Exception as ex:
+        print("clone item error:", ex)
+        st["failed"].append((first.id, f"{type(ex).__name__}: {ex}", None))
+    await asyncio.sleep(CLONE_PAUSE)
+
+async def clone_report(name, st):
+    uid = _cur.get().uid
+    await bot.send_message(uid, f"Clone '{name}' {'stopped' if st['stop'] else 'finished'}: {st['done']} copied, "
+                                f"{len(st['skipped'])} skipped by filters, {len(st['failed'])} failed to send.")
+    items = [("Skipped", x) for x in st["skipped"]] + [("Failed", x) for x in st["failed"]]
+    chunk = ""
+    for kind, (mid, reason, link) in items[:60]:
+        ln = f"{kind} #{mid}: {reason}" + (f"\n{link}" if link else "") + "\n"
+        if len(chunk) + len(ln) > 3800:
+            await bot.send_message(uid, chunk, link_preview=False); chunk = ""
+        chunk += ln
+    if chunk: await bot.send_message(uid, chunk, link_preview=False)
+    if len(items) > 60: await bot.send_message(uid, f"...and {len(items) - 60} more.")
 
 async def run_clone(name, start, stop):
     st = clones[name]
@@ -447,13 +570,13 @@ async def run_clone(name, start, stop):
                 if st["stop"]: break
                 if m.action: continue
                 if buf and (m.grouped_id is None or m.grouped_id != buf[0].grouped_id):
-                    await clone_send(r, buf, st); buf = []
+                    await clone_send(name, r, buf, st); buf = []
                 buf.append(m)
                 if m.grouped_id is None:
-                    await clone_send(r, buf, st); buf = []
-            if buf and not st["stop"]: await clone_send(r, buf, st)
+                    await clone_send(name, r, buf, st); buf = []
+            if buf and not st["stop"]: await clone_send(name, r, buf, st)
             if st["stop"]: break
-        await bot.send_message(_cur.get().uid, f"Clone '{name}' {'stopped' if st['stop'] else 'finished'}: {st['done']} messages copied.")
+        await clone_report(name, st)
     except Exception as ex:
         await bot.send_message(_cur.get().uid, f"Clone '{name}' failed: {ex}")
     finally:
@@ -464,9 +587,15 @@ def start_clone(name, start, stop):
     if name in clones: return "A clone is already running for this redirection."
     if not r["src"] or not r["dst"]:
         return "Needs at least one real source ID and a destination ('private' can't be cloned)."
-    clones[name] = {"stop": False, "done": 0}
+    clones[name] = {"stop": False, "done": 0, "skipped": [], "failed": []}
     clones[name]["task"] = asyncio.create_task(run_clone(name, start, stop))
     return "Clone started. I'll message you when it finishes."
+
+async def _job(name, msgs, coro):
+    try: await coro
+    except Exception as ex:
+        print("job error:", ex)
+        await notify_skip(name, msgs, f"internal error: {type(ex).__name__}: {ex}")
 
 async def process(msgs):
     if not cfg["running"]: return
@@ -475,16 +604,21 @@ async def process(msgs):
     if cid in (IDS["me"], IDS["bot"]) or cid in NEVER: return
     text0, kind = first.message or "", msg_type(first)
     jobs = []
-    for r in cfg["routes"].values():
+    for name, r in cfg["routes"].items():
         if not r["enabled"] or cid in r["dst"]: continue
         hit = cid in r["src"] or (r["private"] and first.is_private and (cfg["outgoing"] or not first.out))
-        if not hit or not passes(r, first) or not await sender_ok(r, first): continue
+        if not hit: continue
+        why = skip_reason(r, first)
+        if why is None and not await sender_ok(r, first): why = "Select Users rule: this sender is not allowed"
+        if why:
+            if why != "silent" and cfg.get("notify_filtered", True): jobs.append(_job(name, msgs, notify_skip(name, msgs, why)))
+            continue
         prefix = ""
         if r["private"] and first.is_private and cid not in r["src"] and cfg["sender"]:
             chat = await first.get_chat()
-            name = " ".join(filter(None, [getattr(chat, "first_name", ""), getattr(chat, "last_name", "")])) or "Unknown"
-            prefix = f"[{name}] "
-        jobs.append(deliver(r, msgs, text0, prefix))
+            sname = " ".join(filter(None, [getattr(chat, "first_name", ""), getattr(chat, "last_name", "")])) or "Unknown"
+            prefix = f"[{sname}] "
+        jobs.append(_job(name, msgs, deliver(r, msgs, text0, prefix, name)))
     if jobs: await asyncio.gather(*jobs)
 
 async def u_msg(e):
@@ -892,7 +1026,9 @@ def settings_menu():
     onoff = lambda v: "ON" if v else "OFF"
     return [[B(f"Forwarding: {onoff(cfg['running'])}", "s:running")],
             [B(f"Forward my own messages: {onoff(cfg['outgoing'])}", "s:outgoing")],
-            [B(f"Add sender name (private chats): {onoff(cfg['sender'])}", "s:sender")]] + (
+            [B(f"Add sender name (private chats): {onoff(cfg['sender'])}", "s:sender")],
+            [B(f"Max re-upload size: {max_mb()} MB", "s:max")],
+            [B(f"Notify on filtered messages: {onoff(cfg.get('notify_filtered', True))}", "s:notify_filtered")]] + (
         [[B("🔌 Disconnect my account", "disc")]] if _cur.get().uid != OWNER else []) + [HOME]
 
 def config_text():
@@ -937,7 +1073,12 @@ async def _on_cb(e):
                 await save()
             await route_menu(e, "filters", d[1])
         elif k == "s":
-            cfg[d[1]] = not cfg[d[1]]; await save(); await show(e, "Settings", settings_menu())
+            if d[1] == "max":
+                opts = [200, 500, 1000, 2000]
+                cfg["max_mb"] = opts[(opts.index(max_mb()) + 1) % len(opts)] if max_mb() in opts else opts[0]
+            else:
+                cfg[d[1]] = not cfg.get(d[1], d[1] == "notify_filtered")
+            await save(); await show(e, "Settings", settings_menu())
         elif k == "w":
             r = cfg["routes"].get(d[1]); wm = r and r.get("wm")
             if wm:
@@ -1000,7 +1141,7 @@ def parse_srcdst(t):
 
 async def _on_msg(e):
     if not e.is_private: return
-    t = (e.raw_text or "").strip()
+    t = INVISIBLE.sub("", e.raw_text or "").strip()
     p0 = pending.get(OWNER)
     if p0 and p0[2] == "img" and (e.photo or e.document) and not t.startswith("/"):
         try:
