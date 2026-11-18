@@ -18,7 +18,7 @@ API_HASH = os.environ["API_HASH"]
 SESSION = os.environ["SESSION_STRING"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 OWNER = int(os.environ.get("OWNER_ID") or 0)          # defaults to your own account id
-MAX_FILE_MB = int(os.environ.get("MAX_FILE_MB", "2000"))
+MAX_FILE_MB = int(os.environ.get("MAX_FILE_MB", "200"))
 TZ_NAME = os.environ.get("TZ_NAME", "Asia/Kolkata")
 TZ = ZoneInfo(TZ_NAME)
 
@@ -408,13 +408,69 @@ async def note_big(m, name=""):
                                  "(message was still forwarded). Raise it in Settings → Max re-upload size.",
                       title="⚠️ Thumbnail skipped")
 
+PROGRESS_MIN_MB = float(os.environ.get("PROGRESS_MIN_MB", "5"))     # no live status for files smaller than this
+PROGRESS_EVERY = float(os.environ.get("PROGRESS_EVERY", "3"))        # seconds between status updates
+
+def fmt_size(b):
+    b = float(b or 0)
+    if b >= 1024 ** 3: return f"{b / 1024 ** 3:.2f} GB"
+    return f"{b / 1024 ** 2:.1f} MB"
+
+def fmt_time(sec):
+    if sec is None: return "calculating..."
+    sec = int(sec)
+    h, rem = divmod(sec, 3600); m, s_ = divmod(rem, 60)
+    return (f"{h}h " if h else "") + (f"{m}m " if h or m else "") + f"{s_}s"
+
+class Progress:
+    """One live status message in your control-bot chat: phase, MB done / total, speed and ETA."""
+    def __init__(self, title):
+        self.uid = _cur.get().uid; self.title = title
+        self.msg = None; self.phase = ""; self.speed = 0.0
+        self.t0 = self.last_t = self.last_edit = 0.0; self.last_cur = 0
+
+    def cb(self, phase, total=0):
+        st = {"off": 0, "last": 0, "ltot": 0}
+        async def _cb(cur, tot):
+            if cur < st["last"]: st["off"] += st["ltot"]          # next file of an album started
+            st["last"], st["ltot"] = cur, tot
+            await self.update(phase, st["off"] + cur, total or tot)
+        return _cb
+
+    async def update(self, phase, cur, tot):
+        try:
+            if not tot or tot < PROGRESS_MIN_MB * 1024 * 1024: return
+            now = time.time()
+            if phase != self.phase:
+                self.phase = phase; self.t0 = self.last_t = now; self.last_cur = 0; self.speed = 0.0; self.last_edit = 0.0
+            if self.msg and now - self.last_edit < PROGRESS_EVERY and cur < tot: return
+            dt = now - self.last_t
+            if dt > 0 and cur > self.last_cur:
+                inst = (cur - self.last_cur) / dt
+                self.speed = inst if not self.speed else 0.6 * self.speed + 0.4 * inst
+            self.last_t, self.last_cur, self.last_edit = now, cur, now
+            pct = min(100, int(cur * 100 / tot)); bar = "█" * (pct // 10) + "░" * (10 - pct // 10)
+            eta = ((tot - cur) / self.speed) if self.speed > 0 else None
+            text = (f"{phase}\n{self.title}\n\n{bar} {pct}%\n{fmt_size(cur)} / {fmt_size(tot)}\n"
+                    f"Speed: {fmt_size(self.speed)}/s\nETA: {fmt_time(eta)}   |   Elapsed: {fmt_time(now - self.t0)}")
+            if self.msg is None: self.msg = await bot.send_message(self.uid, text)
+            else: await bot.edit_message(self.uid, self.msg, text)
+        except Exception:
+            pass                       # a status message must never break forwarding
+
+    async def close(self):
+        if self.msg:
+            try: await bot.delete_messages(self.uid, self.msg)
+            except Exception: pass
+            self.msg = None
+
 async def is_protected(m):
     """True when the source chat has 'Restrict saving content' (noforwards) switched on."""
     if getattr(m, "noforwards", False): return True
     try: return bool(getattr(await m.get_chat(), "noforwards", False))
     except Exception: return False
 
-async def send_plain(dst, f, ms, cap, tmp, extra):
+async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
     """Send by reference. Protected source chats (or any refusal): download your copy, then upload it as your own message."""
     ms = ms if isinstance(ms, list) else [ms]
     prot = await is_protected(ms[0])
@@ -432,11 +488,20 @@ async def send_plain(dst, f, ms, cap, tmp, extra):
         raise SkipError(f"file is {(big[0].file.size or 0) // (1024 * 1024)} MB, above your {max_mb()} MB re-upload limit "
                         f"(Settings -> Max re-upload size) and it has to be re-uploaded ({first_err})")
     fs = f if isinstance(f, list) else [f]
-    paths = [x if isinstance(x, str) else await user.download_media(m, file=tmp + "/") for x, m in zip(fs, ms)]
-    kw2 = dict(extra)
-    if len(paths) == 1 and is_video(ms[0]):          # keep it a streamable video, not a plain file
-        kw2.update(attributes=ms[0].document.attributes, supports_streaming=True)
-    await user.send_file(dst, paths if len(paths) > 1 else paths[0], caption=cap, **kw2)
+    fname = (ms[0].file.name if ms[0].file and ms[0].file.name else "file") + (f" (+{len(ms) - 1} more)" if len(ms) > 1 else "")
+    pr = Progress(f"{name or '-'}: {fname}  ->  {nm(dst)}")
+    try:
+        dl_total = sum((m.file.size or 0) if m.file else 0 for m in ms)
+        paths = [x if isinstance(x, str) else await user.download_media(m, file=tmp + "/", progress_callback=pr.cb("⬇️ Downloading", dl_total))
+                 for x, m in zip(fs, ms)]
+        up_total = sum(os.path.getsize(x) for x in paths if os.path.exists(x))
+        kw2 = dict(extra)
+        if len(paths) == 1 and is_video(ms[0]):          # keep it a streamable video, not a plain file
+            kw2.update(attributes=ms[0].document.attributes, supports_streaming=True)
+        await user.send_file(dst, paths if len(paths) > 1 else paths[0], caption=cap,
+                             progress_callback=pr.cb("⬆️ Uploading", up_total), **kw2)
+    finally:
+        await pr.close()
 
 async def send_one(dst, msgs, text, ents, r=None, name=""):
     c = _cur.get()
@@ -480,13 +545,19 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
             for i, (m, f, w_) in enumerate(zip(media, files, want)):
                 cap, extra = (caption, kwc) if i == 0 else ("", kw0)
                 if w_:
-                    p = f if isinstance(f, str) else await user.download_media(m, file=tmp + "/")
-                    await user.send_file(dst, p, caption=cap, thumb=tp, attributes=m.document.attributes,
-                                         supports_streaming=is_video(m), force_document=not is_video(m), **extra)
+                    fsz = (m.file.size or 0) if m.file else 0
+                    pr = Progress(f"{name or '-'}: {(m.file.name if m.file and m.file.name else 'file')}  ->  {nm(dst)}")
+                    try:
+                        p = f if isinstance(f, str) else await user.download_media(m, file=tmp + "/", progress_callback=pr.cb("⬇️ Downloading", fsz))
+                        await user.send_file(dst, p, caption=cap, thumb=tp, attributes=m.document.attributes,
+                                             supports_streaming=is_video(m), force_document=not is_video(m),
+                                             progress_callback=pr.cb("⬆️ Uploading", os.path.getsize(p) if os.path.exists(p) else fsz), **extra)
+                    finally:
+                        await pr.close()
                 else:
-                    await send_plain(dst, f, m, cap, tmp, extra)
+                    await send_plain(dst, f, m, cap, tmp, extra, name)
         else:
-            await send_plain(dst, files if len(files) > 1 else files[0], media, caption, tmp, kwc)
+            await send_plain(dst, files if len(files) > 1 else files[0], media, caption, tmp, kwc, name)
         if followup: await user.send_message(dst, followup, **kw)
     # tmp folder and every file in it are gone here
     return True
