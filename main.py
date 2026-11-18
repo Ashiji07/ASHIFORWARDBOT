@@ -547,6 +547,34 @@ async def is_protected(m):
     try: return bool(getattr(await m.get_chat(), "noforwards", False))
     except Exception: return False
 
+async def resolve_destination_peer(dst):
+    """Resolve a saved destination ID to a fresh InputPeer using this user session."""
+    try:
+        return await user.get_input_entity(dst)
+    except Exception as cache_error:
+        pass
+
+    try:
+        target_id = int(dst)
+    except (TypeError, ValueError) as ex:
+        raise RuntimeError(f"Invalid destination ID {dst!r}; reselect it from the destination list.") from ex
+
+    try:
+        async for dialog in user.iter_dialogs(limit=None):
+            if int(dialog.id) == target_id:
+                return await user.get_input_entity(dialog.entity)
+    except Exception as ex:
+        raise RuntimeError(
+            f"Could not refresh destination {target_id}: {type(ex).__name__}: {ex}"
+        ) from ex
+
+    raise RuntimeError(
+        f"Destination {target_id} was not found in this Telegram account's dialogs. "
+        "Confirm this exact logged-in user account is a member, refresh the destination "
+        "list in the bot, and select the private channel again."
+    ) from cache_error
+
+
 async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
     """Send by reference. Protected source chats (or any refusal): download your copy, then upload it as your own message."""
     ms = ms if isinstance(ms, list) else [ms]
@@ -584,6 +612,7 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
 
 async def send_one(dst, msgs, text, ents, r=None, name=""):
     c = _cur.get()
+    dst_peer = await resolve_destination_peer(dst)
     clean = set((r or {}).get("clean") or [])
     media = [m for m in msgs if (m.photo or m.document) and msg_type(m) not in clean]
     kw = {"formatting_entities": ents} if ents else {"parse_mode": None}
@@ -591,7 +620,7 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
     if dtopic and dtopic > 1: kw["reply_to"] = dtopic          # post inside that forum topic
     if not media:
         if text.strip():
-            await user.send_message(dst, text, **kw)
+            await user.send_message(dst_peer, text, **kw)
             return True
         return False
     caption, followup = text, ""
@@ -628,16 +657,16 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
                     pr = Progress(f"{name or '-'}: {(m.file.name if m.file and m.file.name else 'file')}  ->  {nm(dst)}")
                     try:
                         p = f if isinstance(f, str) else await fetch_media(m, tmp, pr, 0, fsz)
-                        await user.send_file(dst, p, caption=cap, thumb=tp, attributes=m.document.attributes,
+                        await user.send_file(dst_peer, p, caption=cap, thumb=tp, attributes=m.document.attributes,
                                              supports_streaming=is_video(m), force_document=not is_video(m),
                                              progress_callback=pr.cb("⬆️ Uploading", os.path.getsize(p) if os.path.exists(p) else fsz), **extra)
                     finally:
                         await pr.close()
                 else:
-                    await send_plain(dst, f, m, cap, tmp, extra, name)
+                    await send_plain(dst_peer, f, m, cap, tmp, extra, name)
         else:
-            await send_plain(dst, files if len(files) > 1 else files[0], media, caption, tmp, kwc, name)
-        if followup: await user.send_message(dst, followup, **kw)
+            await send_plain(dst_peer, files if len(files) > 1 else files[0], media, caption, tmp, kwc, name)
+        if followup: await user.send_message(dst_peer, followup, **kw)
     # tmp folder and every file in it are gone here
     return True
 
