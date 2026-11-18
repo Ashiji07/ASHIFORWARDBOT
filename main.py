@@ -18,7 +18,7 @@ API_HASH = os.environ["API_HASH"]
 SESSION = os.environ["SESSION_STRING"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 OWNER = int(os.environ.get("OWNER_ID") or 0)          # defaults to your own account id
-MAX_FILE_MB = int(os.environ.get("MAX_FILE_MB", "200"))
+MAX_FILE_MB = int(os.environ.get("MAX_FILE_MB", "2000"))
 TZ_NAME = os.environ.get("TZ_NAME", "Asia/Kolkata")
 TZ = ZoneInfo(TZ_NAME)
 
