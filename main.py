@@ -18,7 +18,7 @@ API_HASH = os.environ["API_HASH"]
 SESSION = os.environ["SESSION_STRING"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 OWNER = int(os.environ.get("OWNER_ID") or 0)          # defaults to your own account id
-MAX_FILE_MB = int(os.environ.get("MAX_FILE_MB", "2000"))
+MAX_FILE_MB = int(os.environ.get("MAX_FILE_MB", "200"))
 TZ_NAME = os.environ.get("TZ_NAME", "Asia/Kolkata")
 TZ = ZoneInfo(TZ_NAME)
 
@@ -464,6 +464,83 @@ class Progress:
             except Exception: pass
             self.msg = None
 
+# ---- FLOOD_PREMIUM_WAIT_x: Telegram throttles file speed of non-Premium accounts. Telethon 1.36 doesn't retry it by itself.
+FLOOD_PREMIUM_RE = re.compile(r"FLOOD_PREMIUM_WAIT_(\d+)")
+
+def premium_wait(ex):
+    m = FLOOD_PREMIUM_RE.search(f"{ex} {getattr(ex, 'message', '')}")
+    return int(m[1]) if m else None
+
+def patch_flood(client):
+    """Wait and retry the SAME request (one file part) instead of failing the whole upload/download."""
+    orig = getattr(client, "_call", None)
+    if not orig or getattr(client, "_flood_patched", False): return
+    async def _call(*a, **k):
+        for _ in range(200):
+            try: return await orig(*a, **k)
+            except Exception as ex:
+                w = premium_wait(ex)
+                if w is None: raise
+                await asyncio.sleep(min(w, 120) + 1)
+        return await orig(*a, **k)
+    client._call = _call
+    client._flood_patched = True
+
+# ---- parallel chunk download (several 512 KB requests in flight at once; falls back to the normal download on any problem)
+DL_WORKERS = int(os.environ.get("DL_WORKERS", "6"))                  # parallel streams per file (1 = off)
+PARALLEL_MIN_MB = float(os.environ.get("PARALLEL_MIN_MB", "20"))     # smaller files use the normal download
+DL_CHUNK = 512 * 1024
+
+def dl_cb(pr, phase, base, grand):
+    async def _cb(cur, tot): await pr.update(phase, base + cur, grand or tot)
+    return _cb
+
+async def parallel_download(m, tmp, size, pr, base, grand):
+    d = os.path.join(tmp, str(m.id)); os.makedirs(d, exist_ok=True)
+    name = os.path.basename((m.file.name or "") if m.file else "") or ("file" + ((m.file.ext or "") if m.file else ""))
+    path = os.path.join(d, name)
+    nchunks = -(-size // DL_CHUNK)
+    workers = max(1, min(DL_WORKERS, nchunks))
+    per = -(-nchunks // workers)
+    phase = f"⬇️ Downloading (fast, {workers} streams)"
+    done = [0]
+    with open(path, "wb") as fh:
+        fh.truncate(size)
+        async def part(k):
+            first = k * per
+            cnt = min(per, nchunks - first)
+            if cnt <= 0: return
+            pos, end = first * DL_CHUNK, min(size, (first + cnt) * DL_CHUNK)
+            async for chunk in user.iter_download(m.media, offset=pos, limit=cnt, chunk_size=DL_CHUNK,
+                                                  request_size=DL_CHUNK, file_size=size):
+                chunk = chunk[:max(0, end - pos)]
+                fh.seek(pos); fh.write(chunk); pos += len(chunk); done[0] += len(chunk)
+                await pr.update(phase, base + done[0], grand or size)
+                if pos >= end: break
+            if pos != end: raise IOError(f"part {k} ended early ({pos} of {end})")
+        tasks = [asyncio.create_task(part(k)) for k in range(workers)]
+        try:
+            await asyncio.wait_for(asyncio.gather(*tasks), timeout=size / 100_000 + 180)   # stall guard (>= 100 KB/s overall)
+        except BaseException:
+            for t in tasks: t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+    if done[0] != size or os.path.getsize(path) != size:
+        raise IOError(f"size mismatch: got {done[0]} of {size}")
+    return path
+
+async def fetch_media(m, tmp, pr, base, grand):
+    """Download one message's media. Big documents use parallel chunks; any problem -> normal download."""
+    size = (m.file.size or 0) if m.file else 0
+    if m.document and DL_WORKERS > 1 and size >= PARALLEL_MIN_MB * 1024 * 1024:
+        try:
+            return await parallel_download(m, tmp, size, pr, base, grand)
+        except FloodWaitError:
+            raise
+        except Exception as ex:
+            print("parallel download failed, using normal mode:", type(ex).__name__, ex)
+    return await user.download_media(m, file=tmp + "/", progress_callback=dl_cb(pr, "⬇️ Downloading", base, grand))
+
 async def is_protected(m):
     """True when the source chat has 'Restrict saving content' (noforwards) switched on."""
     if getattr(m, "noforwards", False): return True
@@ -492,8 +569,10 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
     pr = Progress(f"{name or '-'}: {fname}  ->  {nm(dst)}")
     try:
         dl_total = sum((m.file.size or 0) if m.file else 0 for m in ms)
-        paths = [x if isinstance(x, str) else await user.download_media(m, file=tmp + "/", progress_callback=pr.cb("⬇️ Downloading", dl_total))
-                 for x, m in zip(fs, ms)]
+        paths, base = [], 0
+        for x, m in zip(fs, ms):
+            paths.append(x if isinstance(x, str) else await fetch_media(m, tmp, pr, base, dl_total))
+            base += (m.file.size or 0) if m.file else 0
         up_total = sum(os.path.getsize(x) for x in paths if os.path.exists(x))
         kw2 = dict(extra)
         if len(paths) == 1 and is_video(ms[0]):          # keep it a streamable video, not a plain file
@@ -548,7 +627,7 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
                     fsz = (m.file.size or 0) if m.file else 0
                     pr = Progress(f"{name or '-'}: {(m.file.name if m.file and m.file.name else 'file')}  ->  {nm(dst)}")
                     try:
-                        p = f if isinstance(f, str) else await user.download_media(m, file=tmp + "/", progress_callback=pr.cb("⬇️ Downloading", fsz))
+                        p = f if isinstance(f, str) else await fetch_media(m, tmp, pr, 0, fsz)
                         await user.send_file(dst, p, caption=cap, thumb=tp, attributes=m.document.attributes,
                                              supports_streaming=is_video(m), force_document=not is_video(m),
                                              progress_callback=pr.cb("⬆️ Uploading", os.path.getsize(p) if os.path.exists(p) else fsz), **extra)
@@ -562,7 +641,7 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
     # tmp folder and every file in it are gone here
     return True
 
-async def deliver(r, msgs, text0, prefix, name="", tries=2):
+async def deliver(r, msgs, text0, prefix, name="", tries=5):
     if r["delay"]: await asyncio.sleep(r["delay"])
     clean = set(r.get("clean") or [])
     any_media = any(m.photo or m.document for m in msgs)
@@ -590,6 +669,10 @@ async def deliver(r, msgs, text0, prefix, name="", tries=2):
             except SkipError as ex:
                 why = str(ex); break
             except Exception as ex:
+                w = premium_wait(ex)
+                if w is not None:
+                    why = "Telegram is limiting upload speed of this (non-Premium) account - still limited after retries"
+                    await asyncio.sleep(min(w, 120) + 1); continue
                 print("send error:", ex); why = f"send failed: {type(ex).__name__}: {ex}"; break
         if not ok:
             all_ok = False
@@ -1372,6 +1455,7 @@ async def sess_del(uid):
 async def make_ctx(uid, client):
     ctx = Ctx(uid, client)
     client.parse_mode = None
+    patch_flood(client)
     me = await client.get_me()
     ctx.ids["me"] = me.id
     ctx.premium = bool(getattr(me, "premium", False))
