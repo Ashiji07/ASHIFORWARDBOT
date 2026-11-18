@@ -351,6 +351,9 @@ def max_mb():
 def too_big(m):
     return bool(m.file and m.file.size and m.file.size > max_mb() * 1024 * 1024)
 
+class TransferCancelled(Exception):
+    """You pressed the Cancel button on a download/upload status message."""
+
 class SkipError(Exception):
     """A message that cannot be sent on purpose (e.g. file too large to re-upload)."""
 
@@ -422,10 +425,13 @@ def fmt_time(sec):
     h, rem = divmod(sec, 3600); m, s_ = divmod(rem, 60)
     return (f"{h}h " if h else "") + (f"{m}m " if h or m else "") + f"{s_}s"
 
+TRANSFERS = {}      # id -> Progress, so the Cancel button can find its transfer
+
 class Progress:
-    """One live status message in your control-bot chat: phase, MB done / total, speed and ETA."""
+    """One live status message in your control-bot chat: phase, MB done / total, speed and ETA, plus a Cancel button."""
     def __init__(self, title):
         self.uid = _cur.get().uid; self.title = title
+        self.id = os.urandom(4).hex(); self.cancelled = False; TRANSFERS[self.id] = self
         self.msg = None; self.phase = ""; self.speed = 0.0
         self.t0 = self.last_t = self.last_edit = 0.0; self.last_cur = 0
 
@@ -438,6 +444,7 @@ class Progress:
         return _cb
 
     async def update(self, phase, cur, tot):
+        if self.cancelled: raise TransferCancelled()          # raised inside Telethon's callback -> aborts the transfer
         try:
             if not tot or tot < PROGRESS_MIN_MB * 1024 * 1024: return
             now = time.time()
@@ -453,12 +460,14 @@ class Progress:
             eta = ((tot - cur) / self.speed) if self.speed > 0 else None
             text = (f"{phase}\n{self.title}\n\n{bar} {pct}%\n{fmt_size(cur)} / {fmt_size(tot)}\n"
                     f"Speed: {fmt_size(self.speed)}/s\nETA: {fmt_time(eta)}   |   Elapsed: {fmt_time(now - self.t0)}")
-            if self.msg is None: self.msg = await bot.send_message(self.uid, text)
-            else: await bot.edit_message(self.uid, self.msg, text)
+            btn = [Button.inline("❌ Cancel", f"xc:{self.id}")]
+            if self.msg is None: self.msg = await bot.send_message(self.uid, text, buttons=btn)
+            else: await bot.edit_message(self.uid, self.msg, text, buttons=btn)
         except Exception:
             pass                       # a status message must never break forwarding
 
     async def close(self):
+        TRANSFERS.pop(self.id, None)
         if self.msg:
             try: await bot.delete_messages(self.uid, self.msg)
             except Exception: pass
@@ -535,7 +544,7 @@ async def fetch_media(m, tmp, pr, base, grand):
     if m.document and DL_WORKERS > 1 and size >= PARALLEL_MIN_MB * 1024 * 1024:
         try:
             return await parallel_download(m, tmp, size, pr, base, grand)
-        except FloodWaitError:
+        except (FloodWaitError, TransferCancelled):
             raise
         except Exception as ex:
             print("parallel download failed, using normal mode:", type(ex).__name__, ex)
@@ -676,6 +685,8 @@ async def deliver(r, msgs, text0, prefix, name="", tries=5):
                 break
             except FloodWaitError as ex:
                 await asyncio.sleep(ex.seconds + 1)
+            except TransferCancelled:
+                why = "cancelled by you (❌ Cancel button)"; break
             except SkipError as ex:
                 why = str(ex); break
             except Exception as ex:
@@ -1655,6 +1666,12 @@ async def unconnected_msg(e):
 
 @bot.on(events.CallbackQuery())
 async def on_cb(e):
+    d_ = (e.data or b"").decode(errors="ignore")
+    if d_.startswith("xc:"):                                   # Cancel button of a download/upload status message
+        pr = TRANSFERS.get(d_[3:])
+        if not pr or pr.uid != e.sender_id: return await e.answer("This transfer has already finished.")
+        pr.cancelled = True
+        return await e.answer("Cancelling...")
     ctx = ctxs.get(e.sender_id)
     if not ctx: return await unconnected_cb(e)
     tok = _cur.set(ctx)
