@@ -591,14 +591,46 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
     finally:
         await pr.close()
 
-IMG_DOC_MIMES = {"image/jpeg": ".jpg", "image/jpg": ".jpg", "image/png": ".png"}
+IMG_NAME_EXTS = {"", ".jpg", ".jpeg", ".png", ".webp"}
 
-def is_image_doc(m):
-    """A picture that was sent as a FILE (download arrow, no preview). Returns the file extension or None."""
+def is_img_candidate(m):
+    """A document that MAY be a picture sent as a FILE (download arrow, no preview). Many such files carry a generic
+    mime type (application/octet-stream) and no extension, so the real check is done on the file's first bytes."""
     d = m.document
-    if not d or m.photo or m.gif or m.sticker or m.video: return None
-    if (d.size or 0) > 10 * 1024 * 1024: return None            # Telegram photos are limited to 10 MB
-    return IMG_DOC_MIMES.get((d.mime_type or "").lower())
+    if not d or m.photo or m.gif or m.sticker or m.video: return False
+    if (d.size or 0) > 10 * 1024 * 1024: return False            # Telegram photos are limited to 10 MB
+    mt = (d.mime_type or "").lower()
+    if mt not in ("", "application/octet-stream") and mt not in ("image/jpeg", "image/jpg", "image/png", "image/webp"): return False
+    ext = os.path.splitext((m.file.name or "") if m.file else "")[1].lower()
+    return ext in IMG_NAME_EXTS
+
+def sniff_image(path):
+    """'.jpg' / '.png' / '.webp' from the file's magic bytes, or None when it is not a picture."""
+    try:
+        with open(path, "rb") as f: h = f.read(12)
+    except Exception: return None
+    if h[:3] == b"\xff\xd8\xff": return ".jpg"
+    if h[:8] == b"\x89PNG\r\n\x1a\n": return ".png"
+    if h[:4] == b"RIFF" and h[8:12] == b"WEBP": return ".webp"
+    return None
+
+def webp_to_jpg(src, dst):
+    from PIL import Image
+    Image.open(src).convert("RGB").save(dst, "JPEG", quality=95)
+
+async def as_photo_path(m, tmp, loop):
+    """Download a candidate and return a .jpg/.png path Telegram will send as a PHOTO, or None if it is not a picture."""
+    base = os.path.join(tmp, f"img_{m.id}")
+    got = await user.download_media(m, file=base)
+    ext = sniff_image(got) if got else None
+    if not ext: return None
+    if ext == ".webp":
+        out = base + ".jpg"
+        await loop.run_in_executor(None, webp_to_jpg, got, out)
+        return out
+    out = base + ext
+    os.replace(got, out)
+    return out
 
 async def send_one(dst, msgs, text, ents, r=None, name=""):
     c = _cur.get()
@@ -623,7 +655,7 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
     th = (r or {}).get("thumb")
     loop = asyncio.get_running_loop()
     # image files are re-sent as real photos, unless the album also holds other files (Telegram can't mix them)
-    mixed = any(m.document and not m.photo and not is_video(m) and not is_image_doc(m) for m in media)
+    mixed = any(m.document and not m.photo and not is_video(m) and not is_img_candidate(m) for m in media)
     with tempfile.TemporaryDirectory() as tmp:
         files, want, conv = [], [], set()
         for m in media:
@@ -637,12 +669,12 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
                     continue
                 except Exception as ex:
                     print("watermark error:", ex)
-            ext = None if mixed else is_image_doc(m)
-            if ext:
+            if not mixed and is_img_candidate(m):
                 try:
-                    files.append(await user.download_media(m, file=os.path.join(tmp, f"img_{m.id}{ext}")))
-                    conv.add(len(files) - 1)
-                    continue
+                    pp = await as_photo_path(m, tmp, loop)
+                    if pp:
+                        files.append(pp); conv.add(len(files) - 1)
+                        continue
                 except Exception as ex:
                     print("image-as-photo conversion failed, keeping file:", ex)
             files.append(m.media)
