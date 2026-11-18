@@ -487,14 +487,9 @@ def patch_flood(client):
     client._flood_patched = True
 
 # ---- parallel chunk download (several 512 KB requests in flight at once; falls back to the normal download on any problem)
-DL_WORKERS = max(1, int(os.environ.get("DL_WORKERS", "4")))      # balanced parallel download streams per file
+DL_WORKERS = int(os.environ.get("DL_WORKERS", "6"))                  # parallel streams per file (1 = off)
 PARALLEL_MIN_MB = float(os.environ.get("PARALLEL_MIN_MB", "20"))     # smaller files use the normal download
 DL_CHUNK = 512 * 1024
-
-# Uploads are limited across concurrent routes for each connected user.
-# Telethon supports part_size_kb up to 512 KB; larger values are not valid MTProto parts.
-UP_WORKERS = max(1, int(os.environ.get("UP_WORKERS", "2")))          # simultaneous re-uploads per user
-UP_PART_SIZE_KB = 512
 
 def dl_cb(pr, phase, base, grand):
     async def _cb(cur, tot): await pr.update(phase, base + cur, grand or tot)
@@ -552,18 +547,6 @@ async def is_protected(m):
     try: return bool(getattr(await m.get_chat(), "noforwards", False))
     except Exception: return False
 
-async def send_uploaded_file(dst, file, **kwargs):
-    """Bound actual uploads per user; reference forwards do not use this helper."""
-    c = _cur.get()
-    sem = getattr(c, "upload_sem", None)
-    if sem is None:
-        sem = asyncio.Semaphore(UP_WORKERS)
-        c.upload_sem = sem
-    # Use Telethon's maximum supported part size; preserve caller progress/options.
-    kwargs.setdefault("part_size_kb", UP_PART_SIZE_KB)
-    async with sem:
-        return await user.send_file(dst, file, **kwargs)
-
 async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
     """Send by reference. Protected source chats (or any refusal): download your copy, then upload it as your own message."""
     ms = ms if isinstance(ms, list) else [ms]
@@ -594,8 +577,8 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
         kw2 = dict(extra)
         if len(paths) == 1 and is_video(ms[0]):          # keep it a streamable video, not a plain file
             kw2.update(attributes=ms[0].document.attributes, supports_streaming=True)
-        await send_uploaded_file(dst, paths if len(paths) > 1 else paths[0], caption=cap,
-                                 progress_callback=pr.cb("⬆️ Uploading", up_total), **kw2)
+        await user.send_file(dst, paths if len(paths) > 1 else paths[0], caption=cap,
+                             progress_callback=pr.cb("⬆️ Uploading", up_total), **kw2)
     finally:
         await pr.close()
 
@@ -645,9 +628,9 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
                     pr = Progress(f"{name or '-'}: {(m.file.name if m.file and m.file.name else 'file')}  ->  {nm(dst)}")
                     try:
                         p = f if isinstance(f, str) else await fetch_media(m, tmp, pr, 0, fsz)
-                        await send_uploaded_file(dst, p, caption=cap, thumb=tp, attributes=m.document.attributes,
-                                                 supports_streaming=is_video(m), force_document=not is_video(m),
-                                                 progress_callback=pr.cb("⬆️ Uploading", os.path.getsize(p) if os.path.exists(p) else fsz), **extra)
+                        await user.send_file(dst, p, caption=cap, thumb=tp, attributes=m.document.attributes,
+                                             supports_streaming=is_video(m), force_document=not is_video(m),
+                                             progress_callback=pr.cb("⬆️ Uploading", os.path.getsize(p) if os.path.exists(p) else fsz), **extra)
                     finally:
                         await pr.close()
                 else:
