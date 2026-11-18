@@ -4,7 +4,7 @@ Telegram self-forwarder + control bot.
 - A private control bot (BOT_TOKEN) gives you a TeleFeed-style button menu to configure everything.
 - Config is saved inside your Saved Messages, so Render's wiped disk doesn't matter.
 """
-import asyncio, base64, contextvars, datetime, hashlib, io, json, os, re, signal, tempfile, threading, time
+import traceback, asyncio, base64, contextvars, datetime, hashlib, io, json, os, re, signal, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from zoneinfo import ZoneInfo
 from telethon import TelegramClient, events, Button
@@ -547,34 +547,6 @@ async def is_protected(m):
     try: return bool(getattr(await m.get_chat(), "noforwards", False))
     except Exception: return False
 
-async def resolve_destination_peer(dst):
-    """Resolve a saved destination ID to a fresh InputPeer using this user session."""
-    try:
-        return await user.get_input_entity(dst)
-    except Exception as cache_error:
-        pass
-
-    try:
-        target_id = int(dst)
-    except (TypeError, ValueError) as ex:
-        raise RuntimeError(f"Invalid destination ID {dst!r}; reselect it from the destination list.") from ex
-
-    try:
-        async for dialog in user.iter_dialogs(limit=None):
-            if int(dialog.id) == target_id:
-                return await user.get_input_entity(dialog.entity)
-    except Exception as ex:
-        raise RuntimeError(
-            f"Could not refresh destination {target_id}: {type(ex).__name__}: {ex}"
-        ) from ex
-
-    raise RuntimeError(
-        f"Destination {target_id} was not found in this Telegram account's dialogs. "
-        "Confirm this exact logged-in user account is a member, refresh the destination "
-        "list in the bot, and select the private channel again."
-    ) from cache_error
-
-
 async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
     """Send by reference. Protected source chats (or any refusal): download your copy, then upload it as your own message."""
     ms = ms if isinstance(ms, list) else [ms]
@@ -612,7 +584,6 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
 
 async def send_one(dst, msgs, text, ents, r=None, name=""):
     c = _cur.get()
-    dst_peer = await resolve_destination_peer(dst)
     clean = set((r or {}).get("clean") or [])
     media = [m for m in msgs if (m.photo or m.document) and msg_type(m) not in clean]
     kw = {"formatting_entities": ents} if ents else {"parse_mode": None}
@@ -620,7 +591,7 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
     if dtopic and dtopic > 1: kw["reply_to"] = dtopic          # post inside that forum topic
     if not media:
         if text.strip():
-            await user.send_message(dst_peer, text, **kw)
+            await user.send_message(dst, text, **kw)
             return True
         return False
     caption, followup = text, ""
@@ -657,18 +628,28 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
                     pr = Progress(f"{name or '-'}: {(m.file.name if m.file and m.file.name else 'file')}  ->  {nm(dst)}")
                     try:
                         p = f if isinstance(f, str) else await fetch_media(m, tmp, pr, 0, fsz)
-                        await user.send_file(dst_peer, p, caption=cap, thumb=tp, attributes=m.document.attributes,
+                        await user.send_file(dst, p, caption=cap, thumb=tp, attributes=m.document.attributes,
                                              supports_streaming=is_video(m), force_document=not is_video(m),
                                              progress_callback=pr.cb("⬆️ Uploading", os.path.getsize(p) if os.path.exists(p) else fsz), **extra)
                     finally:
                         await pr.close()
                 else:
-                    await send_plain(dst_peer, f, m, cap, tmp, extra, name)
+                    await send_plain(dst, f, m, cap, tmp, extra, name)
         else:
-            await send_plain(dst_peer, files if len(files) > 1 else files[0], media, caption, tmp, kwc, name)
-        if followup: await user.send_message(dst_peer, followup, **kw)
+            await send_plain(dst, files if len(files) > 1 else files[0], media, caption, tmp, kwc, name)
+        if followup: await user.send_message(dst, followup, **kw)
     # tmp folder and every file in it are gone here
     return True
+
+async def migrated_id(old):
+    """A basic group that was upgraded to a supergroup keeps working only under its new -100... id."""
+    try:
+        ent = await user.get_entity(old)
+        mig = getattr(ent, "migrated_to", None)
+        if mig: return int(f"-100{mig.channel_id}")
+    except Exception as ex:
+        print("migration lookup failed:", ex)
+    return None
 
 async def deliver(r, msgs, text0, prefix, name="", tries=5):
     if r["delay"]: await asyncio.sleep(r["delay"])
@@ -685,8 +666,8 @@ async def deliver(r, msgs, text0, prefix, name="", tries=5):
         text = ""
     ents = msgs[0].entities if (text and base == text0) else None    # ending text is appended, so formatting stays valid
     all_ok = True
-    for dst in r["dst"]:
-        ok, why = False, "Telegram flood limit - could not send even after waiting"
+    for dst in list(r["dst"]):
+        ok, why, moved = False, "Telegram flood limit - could not send even after waiting", False
         for _ in range(tries):
             try:
                 ok = bool(await send_one(dst, msgs, text, ents, r, name))
@@ -702,7 +683,23 @@ async def deliver(r, msgs, text0, prefix, name="", tries=5):
                 if w is not None:
                     why = "Telegram is limiting upload speed of this (non-Premium) account - still limited after retries"
                     await asyncio.sleep(min(w, 120) + 1); continue
-                print("send error:", ex); why = f"send failed: {type(ex).__name__}: {ex}"; break
+                if type(ex).__name__ in ("PeerIdInvalidError", "ChatIdInvalidError") and -1_000_000_000_000 < dst < 0 and not moved:
+                    new = await migrated_id(dst)          # old basic group that was upgraded to a supergroup?
+                    if new:
+                        moved = True
+                        r["dst"][:] = [new if x == dst else x for x in r["dst"]]
+                        dt = r.get("dst_topics") or {}
+                        if str(dst) in dt: dt[str(new)] = dt.pop(str(dst))
+                        try: await save()
+                        except Exception: pass
+                        dst = new; continue
+                    why = ("destination chat is not valid for this account (left it, deleted, or the id is wrong) - "
+                           "re-select the destination of this redirection")
+                    break
+                traceback.print_exc()
+                fr = traceback.extract_tb(ex.__traceback__)[-2:]
+                where = " <- ".join(f"{os.path.basename(f.filename)}:{f.lineno} {f.name}" for f in reversed(fr))
+                print("send error:", ex); why = f"send failed: {type(ex).__name__}: {ex}  [at {where}]"; break
         if not ok:
             all_ok = False
             await notify_skip(name, msgs, why, dst)
