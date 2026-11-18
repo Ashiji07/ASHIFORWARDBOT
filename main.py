@@ -591,6 +591,15 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
     finally:
         await pr.close()
 
+IMG_DOC_MIMES = {"image/jpeg": ".jpg", "image/jpg": ".jpg", "image/png": ".png"}
+
+def is_image_doc(m):
+    """A picture that was sent as a FILE (download arrow, no preview). Returns the file extension or None."""
+    d = m.document
+    if not d or m.photo or m.gif or m.sticker or m.video: return None
+    if (d.size or 0) > 10 * 1024 * 1024: return None            # Telegram photos are limited to 10 MB
+    return IMG_DOC_MIMES.get((d.mime_type or "").lower())
+
 async def send_one(dst, msgs, text, ents, r=None, name=""):
     c = _cur.get()
     clean = set((r or {}).get("clean") or [])
@@ -613,8 +622,10 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
     logo = await get_logo(wm["img"]) if wm_on and wm.get("img") else None
     th = (r or {}).get("thumb")
     loop = asyncio.get_running_loop()
+    # image files are re-sent as real photos, unless the album also holds other files (Telegram can't mix them)
+    mixed = any(m.document and not m.photo and not is_video(m) and not is_image_doc(m) for m in media)
     with tempfile.TemporaryDirectory() as tmp:
-        files, want = [], []
+        files, want, conv = [], [], set()
         for m in media:
             wants = bool(th and th.get("img") and ((th.get("video") and is_video(m)) or (th.get("pdf") and is_pdf(m))))
             if wants and too_big(m): await note_big(m, name)
@@ -626,7 +637,27 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
                     continue
                 except Exception as ex:
                     print("watermark error:", ex)
+            ext = None if mixed else is_image_doc(m)
+            if ext:
+                try:
+                    files.append(await user.download_media(m, file=os.path.join(tmp, f"img_{m.id}{ext}")))
+                    conv.add(len(files) - 1)
+                    continue
+                except Exception as ex:
+                    print("image-as-photo conversion failed, keeping file:", ex)
             files.append(m.media)
+        fb_files = [media[i].media if i in conv else files[i] for i in range(len(files))]    # originals, in case a photo is refused
+
+        async def go(f, ms_, cap_, extra_, fb):
+            try:
+                await send_plain(dst, f, ms_, cap_, tmp, extra_, name)
+            except (FloodWaitError, TransferCancelled, SkipError):
+                raise
+            except Exception as ex:
+                if fb is None or premium_wait(ex) is not None: raise
+                print("sending as photo failed, sending as file:", ex)
+                await send_plain(dst, fb, ms_, cap_, tmp, extra_, name)
+
         tp = await get_thumb_path(th, tmp) if any(want) else None
         if not tp: want = [False] * len(want)
         if any(want):      # thumbnails can't be set on albums, so these items are sent one by one
@@ -643,9 +674,10 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
                     finally:
                         await pr.close()
                 else:
-                    await send_plain(dst, f, m, cap, tmp, extra, name)
+                    await go(f, m, cap, extra, fb_files[i] if i in conv else None)
         else:
-            await send_plain(dst, files if len(files) > 1 else files[0], media, caption, tmp, kwc, name)
+            await go(files if len(files) > 1 else files[0], media, caption, kwc,
+                     (fb_files if len(files) > 1 else fb_files[0]) if conv else None)
         if followup: await user.send_message(dst, followup, **kw)
     # tmp folder and every file in it are gone here
     return True
