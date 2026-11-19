@@ -467,6 +467,8 @@ class Progress:
         self.id = os.urandom(4).hex(); self.cancelled = False; TRANSFERS[self.id] = self
         self.msg = None; self.phase = ""; self.speed = 0.0
         self.t0 = self.last_t = self.last_edit = 0.0; self.last_cur = 0
+        # Parallel download workers share this Progress object. Serialize message creation/edits.
+        self.update_lock = asyncio.Lock()
 
     def cb(self, phase, total=0):
         st = {"off": 0, "last": 0, "ltot": 0}
@@ -477,27 +479,50 @@ class Progress:
         return _cb
 
     async def update(self, phase, cur, tot):
-        if self.cancelled: raise TransferCancelled()          # raised inside Telethon's callback -> aborts the transfer
-        try:
-            if not tot or tot < PROGRESS_MIN_MB * 1024 * 1024: return
+        # Multiple DL_WORKERS call this concurrently. Without the lock they can all
+        # observe msg=None and each send a separate Telegram progress message.
+        async with self.update_lock:
+            if self.cancelled:
+                raise TransferCancelled()
+            if not tot or tot < PROGRESS_MIN_MB * 1024 * 1024:
+                return
+
             now = time.time()
             if phase != self.phase:
-                self.phase = phase; self.t0 = self.last_t = now; self.last_cur = 0; self.speed = 0.0; self.last_edit = 0.0
-            if self.msg and now - self.last_edit < PROGRESS_EVERY and cur < tot: return
+                self.phase = phase
+                self.t0 = self.last_t = now
+                self.last_cur = 0
+                self.speed = 0.0
+                self.last_edit = 0.0
+
+            if self.msg is not None and now - self.last_edit < PROGRESS_EVERY and cur < tot:
+                return
+
             dt = now - self.last_t
             if dt > 0 and cur > self.last_cur:
                 inst = (cur - self.last_cur) / dt
                 self.speed = inst if not self.speed else 0.6 * self.speed + 0.4 * inst
-            self.last_t, self.last_cur, self.last_edit = now, cur, now
-            pct = min(100, int(cur * 100 / tot)); bar = "█" * (pct // 10) + "░" * (10 - pct // 10)
+
+            self.last_t = now
+            self.last_cur = max(self.last_cur, cur)
+            self.last_edit = now
+            pct = min(100, int(cur * 100 / tot))
+            bar = "█" * (pct // 10) + "░" * (10 - pct // 10)
             eta = ((tot - cur) / self.speed) if self.speed > 0 else None
             text = (f"{phase}\n{self.title}\n\n{bar} {pct}%\n{fmt_size(cur)} / {fmt_size(tot)}\n"
                     f"Speed: {fmt_size(self.speed)}/s\nETA: {fmt_time(eta)}   |   Elapsed: {fmt_time(now - self.t0)}")
             btn = [Button.inline("❌ Cancel", f"xc:{self.id}")]
-            if self.msg is None: self.msg = await bot.send_message(self.uid, text, buttons=btn)
-            else: await bot.edit_message(self.uid, self.msg, text, buttons=btn)
-        except Exception:
-            pass                       # a status message must never break forwarding
+            try:
+                if self.msg is None:
+                    # Assign immediately while holding the lock, so only one message is created.
+                    self.msg = await bot.send_message(self.uid, text, buttons=btn)
+                else:
+                    await bot.edit_message(self.uid, self.msg.id, text, buttons=btn)
+            except MessageNotModifiedError:
+                pass
+            except Exception as ex:
+                # Progress UI failures must not break the underlying transfer.
+                print(f"progress update error [{self.id}]: {type(ex).__name__}: {ex}", flush=True)
 
     async def close(self):
         TRANSFERS.pop(self.id, None)
@@ -596,14 +621,14 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
     #    (no Render bandwidth used). Only if Telegram refuses do we download + re-upload.
     try:
         await user.send_file(dst, f, caption=cap, **extra)
-        print("sent by reference (no upload)")
+        print(f"[REFERENCE SUCCESS] destination={dst} file={name or 'media'} sent by reference (no upload)", flush=True)
         return
     except FloodWaitError:
         raise
     except Exception as ex1:
         first_err = f"{type(ex1).__name__}: {ex1}"
         if await is_protected(ms[0]): first_err = f"source chat has 'Restrict saving content' ON ({first_err})"
-        print("by-reference send refused, re-uploading:", first_err)
+        print(f"[REFERENCE FAILED] destination={dst} file={name or 'media'}; re-uploading: {first_err}", flush=True)
     big = [m for m in ms if too_big(m)]
     if big:
         raise SkipError(f"file is {(big[0].file.size or 0) // (1024 * 1024)} MB, above your {max_mb()} MB re-upload limit "
@@ -623,7 +648,7 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
             kw2.update(attributes=ms[0].document.attributes, supports_streaming=True)
         await user.send_file(dst, paths if len(paths) > 1 else paths[0], caption=cap,
                              progress_callback=pr.cb("⬆️ Uploading", up_total), **kw2)
-        print(f"re-uploaded {fmt_size(up_total)} (counts as Render bandwidth)")
+        print(f"[RE-UPLOADED] {fmt_size(up_total)} (counts as Render bandwidth)", flush=True)
     finally:
         await pr.close()
 
