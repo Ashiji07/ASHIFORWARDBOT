@@ -5,7 +5,7 @@ Telegram self-forwarder + control bot.
 - Config is saved inside your Saved Messages, so Render's wiped disk doesn't matter.
 """
 import traceback, asyncio, base64, contextvars, datetime, hashlib, io, json, os, re, signal, tempfile, threading, time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 from telethon import TelegramClient, events, Button
 from cryptography.fernet import Fernet
@@ -87,32 +87,65 @@ ROUTE_DEFAULT = {"src": [], "dst": [], "private": False, "enabled": True,
 MARK = "#TELEFEED_CFG\n"
 
 # ---------------------------------------------------------------- persistence
+MARK_FILE = "#TELEFEED_CFG_FILE"
+
+async def _cfg_candidates():
+    """Every config message in Saved Messages, newest first (text version or file version)."""
+    found = {}
+    for q in ("#TELEFEED_CFG", "#TELEFEED_CFG_FILE"):
+        try:
+            async for m in user.iter_messages("me", search=q, limit=20):
+                if m.out and (m.message or "").startswith("#TELEFEED_CFG"): found[m.id] = m
+        except Exception as ex:
+            print("config search error:", ex)
+    if not found:                                   # search can miss -> scan recent history instead
+        async for m in user.iter_messages("me", limit=300):
+            if m.out and (m.message or "").startswith("#TELEFEED_CFG"): found[m.id] = m
+    return [found[i] for i in sorted(found, reverse=True)]
+
 async def load_cfg():
     c = _cur.get()
-    async for m in user.iter_messages("me", search="#TELEFEED_CFG", limit=10):
-        if m.out and (m.message or "").startswith(MARK):
-            try:
-                data = json.loads(m.message[len(MARK):])
-                cfg.update(data)
-                cfg["routes"] = {k: {**json.loads(json.dumps(ROUTE_DEFAULT)), **v} for k, v in cfg["routes"].items()}
-                c.cfg_msg_id = m.id
-                return
-            except Exception as ex:
-                print("config load error:", ex)
+    for m in await _cfg_candidates():
+        try:
+            is_file = (m.message or "").startswith(MARK_FILE)
+            if is_file: raw = (await user.download_media(m, file=bytes)).decode("utf-8")
+            else: raw = m.message[len(MARK):] if m.message.startswith(MARK) else None
+            if raw is None: continue
+            data = json.loads(raw)
+            cfg.update(data)
+            cfg["routes"] = {k: {**json.loads(json.dumps(ROUTE_DEFAULT)), **v} for k, v in cfg["routes"].items()}
+            c.cfg_msg_id, c.cfg_is_file = m.id, is_file
+            return
+        except Exception as ex:
+            print("config load error (trying an older copy):", ex)
+
+async def _drop_cfg_msg(c, keep_id):
+    if c.cfg_msg_id and c.cfg_msg_id != keep_id:
+        try: await c.client.delete_messages("me", c.cfg_msg_id)
+        except Exception: pass
 
 async def save():
     c = _cur.get()
     async with c.lock:
-        text = MARK + json.dumps(c.cfg, separators=(",", ":"))
+        body = json.dumps(c.cfg, separators=(",", ":"), ensure_ascii=False)      # ensure_ascii=False: fancy fonts/Hindi stay short
         try:
-            if c.cfg_msg_id:
-                await c.client.edit_message("me", c.cfg_msg_id, text)
-            else:
-                c.cfg_msg_id = (await c.client.send_message("me", text)).id
-        except MessageNotModifiedError:
-            pass
+            if len(MARK + body) <= 3900:                                         # fits one Telegram message
+                try:
+                    if c.cfg_msg_id and not getattr(c, "cfg_is_file", False):
+                        await c.client.edit_message("me", c.cfg_msg_id, MARK + body)
+                    else:
+                        new = await c.client.send_message("me", MARK + body)
+                        await _drop_cfg_msg(c, new.id); c.cfg_msg_id, c.cfg_is_file = new.id, False
+                    return
+                except MessageNotModifiedError:
+                    return
+            f = io.BytesIO(body.encode("utf-8")); f.name = "telefeed_config.json"   # too long for a message -> store as a file
+            new = await c.client.send_file("me", f, caption=MARK_FILE, force_document=True)
+            await _drop_cfg_msg(c, new.id); c.cfg_msg_id, c.cfg_is_file = new.id, True
         except Exception as ex:
             print("config save error:", ex)
+            try: await bot.send_message(c.uid, f"⚠️ Your settings could NOT be saved ({type(ex).__name__}: {ex}). They will be lost on restart.")
+            except Exception: pass
 
 # ---------------------------------------------------------------- forwarding logic
 def msg_type(m):
@@ -1783,9 +1816,26 @@ async def restore_users():
 
 # ---------------------------------------------------------------- Render health endpoint + startup
 class H(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+    # UptimeRobot checks with HEAD by default; without do_HEAD Python answers "501 Not Implemented" and the monitor shows DOWN
+    def _head(self):
+        self.send_response(200); self.send_header("Content-Type", "text/plain"); self.send_header("Content-Length", "2"); self.end_headers()
+    def do_HEAD(self): self._head()
+    def do_GET(self): self._head(); self.wfile.write(b"ok")
     def log_message(self, *a): pass
+
+async def keepalive():
+    """Render's free web service sleeps after 15 min without inbound requests: request our own public URL every 9 min."""
+    import urllib.request
+    url = os.environ.get("KEEPALIVE_URL") or os.environ.get("RENDER_EXTERNAL_URL")
+    if not url: return
+    def ping():
+        try:
+            urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "keepalive"}), timeout=20).read()
+        except Exception as ex:
+            print("keepalive ping failed:", ex)
+    while True:
+        await asyncio.sleep(540)
+        await asyncio.get_running_loop().run_in_executor(None, ping)
 
 async def shutdown():
     """On SIGTERM (Render redeploy) disconnect cleanly so the next instance can take over the session."""
@@ -1800,7 +1850,7 @@ async def shutdown():
 async def main():
     global OWNER
     from telethon.errors import AuthKeyDuplicatedError
-    threading.Thread(target=lambda: HTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), H).serve_forever(),
+    threading.Thread(target=lambda: ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), H).serve_forever(),
                      daemon=True).start()
     for sig in (signal.SIGTERM, signal.SIGINT):
         try: LOOP.add_signal_handler(sig, lambda: asyncio.ensure_future(shutdown()))
@@ -1821,6 +1871,7 @@ async def main():
     OWNER = OWNER or (await owner_client.get_me()).id
     ctxs[OWNER] = await make_ctx(OWNER, owner_client)
     await restore_users()
+    asyncio.create_task(keepalive())
     print(f"Running with {len(ctxs)} account(s). Open your control bot and send /start")
     await asyncio.gather(owner_client.run_until_disconnected(), bot.run_until_disconnected())
 
