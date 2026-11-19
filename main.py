@@ -592,16 +592,18 @@ async def is_protected(m):
 async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
     """Send by reference. Protected source chats (or any refusal): download your copy, then upload it as your own message."""
     ms = ms if isinstance(ms, list) else [ms]
-    prot = await is_protected(ms[0])
-    first_err = "source chat has 'Restrict saving content' ON" if prot else ""
-    if not prot:
-        try:
-            await user.send_file(dst, f, caption=cap, **extra)
-            return
-        except FloodWaitError:
-            raise
-        except Exception as ex1:
-            first_err = f"{type(ex1).__name__}: {ex1}"
+    # 1) always try by reference first: Telegram copies the file on its own servers, nothing is uploaded from here
+    #    (no Render bandwidth used). Only if Telegram refuses do we download + re-upload.
+    try:
+        await user.send_file(dst, f, caption=cap, **extra)
+        print("sent by reference (no upload)")
+        return
+    except FloodWaitError:
+        raise
+    except Exception as ex1:
+        first_err = f"{type(ex1).__name__}: {ex1}"
+        if await is_protected(ms[0]): first_err = f"source chat has 'Restrict saving content' ON ({first_err})"
+        print("by-reference send refused, re-uploading:", first_err)
     big = [m for m in ms if too_big(m)]
     if big:
         raise SkipError(f"file is {(big[0].file.size or 0) // (1024 * 1024)} MB, above your {max_mb()} MB re-upload limit "
@@ -621,6 +623,7 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
             kw2.update(attributes=ms[0].document.attributes, supports_streaming=True)
         await user.send_file(dst, paths if len(paths) > 1 else paths[0], caption=cap,
                              progress_callback=pr.cb("⬆️ Uploading", up_total), **kw2)
+        print(f"re-uploaded {fmt_size(up_total)} (counts as Render bandwidth)")
     finally:
         await pr.close()
 
