@@ -354,6 +354,28 @@ def is_video(m): return bool(m.video) and not m.gif
 
 AUDIO_EXTS = {".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".flac", ".wav", ".wma", ".amr", ".aiff", ".aif"}
 
+def sniff_audio_file(path):
+    """Detect common audio containers from file contents, even when the filename has no extension."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(64)
+    except Exception:
+        return None
+    if head.startswith(b"OggS"):
+        return (".ogg", "audio/ogg")
+    if head.startswith(b"ID3") or (len(head) > 1 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0):
+        return (".mp3", "audio/mpeg")
+    if head.startswith(b"fLaC"):
+        return (".flac", "audio/flac")
+    if head.startswith(b"RIFF") and head[8:12] == b"WAVE":
+        return (".wav", "audio/wav")
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        return (".m4a", "audio/mp4")
+    if len(head) > 2 and head[0] == 0xFF and (head[1] & 0xF6) == 0xF0:
+        return (".aac", "audio/aac")
+    return None
+
+
 def is_audio_file(m):
     """Recognize Telegram audio media and ordinary audio files sent as generic documents."""
     if not getattr(m, "document", None) or getattr(m, "voice", False):
@@ -651,41 +673,99 @@ async def is_protected(m):
     except Exception: return False
 
 async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
-    """Send by reference. Protected source chats (or any refusal): download your copy, then upload it as your own message."""
+    """Send by reference when possible; re-upload detected audio with proper Telegram audio attributes."""
     ms = ms if isinstance(ms, list) else [ms]
-    # 1) always try by reference first: Telegram copies the file on its own servers, nothing is uploaded from here
-    #    (no Render bandwidth used). Only if Telegram refuses do we download + re-upload.
-    try:
-        await user.send_file(dst, f, caption=cap, **extra)
-        print(f"[REFERENCE SUCCESS] destination={dst} file={name or 'media'} sent by reference (no upload)", flush=True)
-        return
-    except FloodWaitError:
-        raise
-    except Exception as ex1:
-        first_err = f"{type(ex1).__name__}: {ex1}"
-        if await is_protected(ms[0]): first_err = f"source chat has 'Restrict saving content' ON ({first_err})"
-        print(f"[REFERENCE FAILED] destination={dst} file={name or 'media'}; re-uploading: {first_err}", flush=True)
+    send_extra = dict(extra)
+    audio_probe_path = None
+    audio_mime = None
+    audio_ext = None
+    force_audio_upload = False
+
+    # Telegram documents without an extension/MIME can still contain audio (for example
+    # an Ogg/Opus file named only "audio_1692"). Inspect the actual bytes in that case.
+    if len(ms) == 1 and getattr(ms[0], "document", None) and not getattr(ms[0], "voice", False):
+        source = ms[0]
+        if is_audio_file(source):
+            force_audio_upload = True
+        else:
+            mime = (getattr(source.document, "mime_type", "") or "").lower()
+            filename = (source.file.name or "") if getattr(source, "file", None) else ""
+            ext = os.path.splitext(filename)[1].lower()
+            if not mime.startswith("audio/") and ext not in AUDIO_EXTS:
+                try:
+                    audio_probe_path = await user.download_media(source, file=tmp + "/")
+                    detected = sniff_audio_file(audio_probe_path) if audio_probe_path else None
+                    if detected:
+                        audio_ext, audio_mime = detected
+                        force_audio_upload = True
+                except Exception as probe_error:
+                    print("audio content detection failed:", probe_error, flush=True)
+
+    if force_audio_upload:
+        # Re-upload audio instead of copying a generic document reference, so Telegram
+        # receives the audio attribute and the correct container MIME type.
+        if not audio_probe_path:
+            audio_probe_path = await user.download_media(ms[0], file=tmp + "/")
+        if audio_probe_path:
+            detected = sniff_audio_file(audio_probe_path)
+            if detected:
+                audio_ext, audio_mime = detected
+            if audio_ext:
+                root, old_ext = os.path.splitext(audio_probe_path)
+                if old_ext.lower() != audio_ext:
+                    renamed = root + audio_ext
+                    os.replace(audio_probe_path, renamed)
+                    audio_probe_path = renamed
+            send_extra.update(
+                attributes=audio_document_attributes(ms[0], audio_probe_path),
+                force_document=False,
+            )
+            if audio_mime:
+                send_extra["mime_type"] = audio_mime
+            print(f"[AUDIO DETECTED] {audio_ext or 'audio'}; uploading with Telegram audio attributes", flush=True)
+
+    # Normal media still uses Telegram's server-side reference copy (no local upload).
+    # Audio is deliberately uploaded with attributes to avoid it becoming a generic file.
+    if not force_audio_upload:
+        try:
+            await user.send_file(dst, f, caption=cap, **send_extra)
+            print(f"[REFERENCE SUCCESS] destination={dst} file={name or 'media'} sent by reference (no upload)", flush=True)
+            return
+        except FloodWaitError:
+            raise
+        except Exception as ex1:
+            first_err = f"{type(ex1).__name__}: {ex1}"
+            if await is_protected(ms[0]):
+                first_err = f"source chat has 'Restrict saving content' ON ({first_err})"
+            print(f"[REFERENCE FAILED] destination={dst} file={name or 'media'}; re-uploading: {first_err}", flush=True)
+    else:
+        first_err = "audio re-upload required to apply Telegram audio metadata"
+
     big = [m for m in ms if too_big(m)]
     if big:
         raise SkipError(f"file is {(big[0].file.size or 0) // (1024 * 1024)} MB, above your {max_mb()} MB re-upload limit "
                         f"(Settings -> Max re-upload size) and it has to be re-uploaded ({first_err})")
+
     fs = f if isinstance(f, list) else [f]
     fname = (ms[0].file.name if ms[0].file and ms[0].file.name else "file") + (f" (+{len(ms) - 1} more)" if len(ms) > 1 else "")
     pr = Progress(f"{name or '-'}: {fname}  ->  {nm(dst)}")
     try:
         dl_total = sum((m.file.size or 0) if m.file else 0 for m in ms)
         paths, base = [], 0
-        for x, m in zip(fs, ms):
-            paths.append(x if isinstance(x, str) else await fetch_media(m, tmp, pr, base, dl_total))
+        for index, (x, m) in enumerate(zip(fs, ms)):
+            if index == 0 and audio_probe_path:
+                paths.append(audio_probe_path)
+            else:
+                paths.append(x if isinstance(x, str) else await fetch_media(m, tmp, pr, base, dl_total))
             base += (m.file.size or 0) if m.file else 0
         up_total = sum(os.path.getsize(x) for x in paths if os.path.exists(x))
-        kw2 = dict(extra)
+        kw2 = dict(send_extra)
         if len(paths) == 1 and getattr(ms[0], "document", None):
-            if is_video(ms[0]):                          # keep it a streamable video, not a plain file
+            if is_video(ms[0]):
                 kw2.update(attributes=ms[0].document.attributes, supports_streaming=True, force_document=False)
-            elif is_audio_file(ms[0]):                   # MP3/M4A/etc. must remain Telegram audio, not a generic file
+            elif is_audio_file(ms[0]) or force_audio_upload:
                 kw2.update(attributes=audio_document_attributes(ms[0], paths[0]), force_document=False)
-            elif getattr(ms[0], "voice", False):         # preserve voice-note metadata
+            elif getattr(ms[0], "voice", False):
                 kw2.update(attributes=ms[0].document.attributes, force_document=False)
         await user.send_file(dst, paths if len(paths) > 1 else paths[0], caption=cap,
                              progress_callback=pr.cb("⬆️ Uploading", up_total), **kw2)
