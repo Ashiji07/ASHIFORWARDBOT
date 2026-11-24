@@ -4,7 +4,7 @@ Telegram self-forwarder + control bot.
 - A private control bot (BOT_TOKEN) gives you a TeleFeed-style button menu to configure everything.
 - Config is saved inside your Saved Messages, so Render's wiped disk doesn't matter.
 """
-import traceback, asyncio, base64, contextvars, datetime, hashlib, io, json, os, re, signal, tempfile, threading, time
+import traceback, asyncio, base64, contextvars, datetime, hashlib, io, json, os, re, signal, tempfile, threading, time, subprocess, shutil
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 from telethon import TelegramClient, events, Button
@@ -385,29 +385,157 @@ def is_audio_file(m):
     ext = os.path.splitext(filename)[1].lower()
     return bool(getattr(m, "audio", False) or mime.startswith("audio/") or ext in AUDIO_EXTS)
 
-def audio_document_attributes(m, file_path=None):
-    """Preserve audio metadata; add Telegram's audio attribute if the source is a generic audio document."""
+
+def _audio_duration_seconds(path):
+    """Read duration with ffprobe first, then Mutagen as a fallback."""
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        try:
+            result = subprocess.run(
+                [ffprobe, "-v", "error", "-show_entries", "format=duration",
+                 "-of", "default=noprint_wrappers=1:nokey=1", path],
+                capture_output=True, text=True, timeout=30
+            )
+            if result.returncode == 0:
+                return max(0, int(float(result.stdout.strip())))
+        except Exception:
+            pass
+    try:
+        from mutagen import File as MutagenFile
+        info = MutagenFile(path)
+        if info and getattr(info, "info", None):
+            return max(0, int(info.info.length))
+    except Exception:
+        pass
+    return 0
+
+
+def _pack_5bit_waveform(values):
+    """Pack Telegram voice waveform amplitudes (0..31) into 5-bit little-endian values."""
+    out = bytearray()
+    accumulator = 0
+    bits = 0
+    for value in values:
+        accumulator |= (max(0, min(31, int(value))) & 31) << bits
+        bits += 5
+        while bits >= 8:
+            out.append(accumulator & 0xFF)
+            accumulator >>= 8
+            bits -= 8
+    if bits:
+        out.append(accumulator & 0xFF)
+    return bytes(out)
+
+
+def _voice_waveform(path):
+    """Create a compact 100-bar waveform using ffmpeg-decoded PCM."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-v", "error", "-i", path, "-ac", "1", "-ar", "8000",
+             "-f", "s16le", "-"],
+            capture_output=True, timeout=180
+        )
+        if result.returncode != 0 or len(result.stdout) < 2:
+            return None
+        import array
+        pcm = array.array("h")
+        pcm.frombytes(result.stdout[:len(result.stdout) // 2 * 2])
+        count = len(pcm)
+        bars = 100
+        values = []
+        for i in range(bars):
+            left = i * count // bars
+            right = max(left + 1, (i + 1) * count // bars)
+            chunk = pcm[left:right]
+            peak = max((abs(x) for x in chunk), default=0)
+            values.append(round((peak / 32767) * 31))
+        peak_all = max(values, default=1) or 1
+        # Normalize gently so quiet but audible recordings still show a visible waveform.
+        values = [max(1, min(31, round(v * 31 / peak_all))) for v in values]
+        return _pack_5bit_waveform(values)
+    except Exception as ex:
+        print("voice waveform generation failed:", ex, flush=True)
+        return None
+
+
+def prepare_telegram_voice(path, tmp):
+    """
+    Prepare an audio file as a Telegram voice-note upload.
+    Telegram voice bubbles require OGG/Opus plus DocumentAttributeAudio(voice=True).
+    """
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    final_path = path
+    codec = None
+
+    if ffprobe:
+        try:
+            probe = subprocess.run(
+                [ffprobe, "-v", "error", "-select_streams", "a:0",
+                 "-show_entries", "stream=codec_name", "-of", "default=noprint_wrappers=1:nokey=1", path],
+                capture_output=True, text=True, timeout=30
+            )
+            if probe.returncode == 0:
+                codec = probe.stdout.strip().splitlines()[0] if probe.stdout.strip() else None
+        except Exception:
+            pass
+
+    # Keep existing OGG/Opus untouched; convert other codecs/containers when ffmpeg exists.
+    is_ogg_opus = codec == "opus" and (path.lower().endswith((".ogg", ".oga", ".opus")) or
+                                       (open(path, "rb").read(4) == b"OggS"))
+    if not is_ogg_opus and ffmpeg:
+        converted = os.path.join(tmp, "telegram_voice.ogg")
+        try:
+            result = subprocess.run(
+                [ffmpeg, "-y", "-v", "error", "-i", path, "-vn", "-ac", "1",
+                 "-ar", "48000", "-c:a", "libopus", "-b:a", "32k",
+                 "-application", "voip", "-f", "ogg", converted],
+                capture_output=True, timeout=300
+            )
+            if result.returncode == 0 and os.path.isfile(converted) and os.path.getsize(converted) > 0:
+                final_path = converted
+            else:
+                print("audio-to-Opus conversion failed; will use regular audio upload:",
+                      result.stderr.decode("utf-8", "replace")[-1200:], flush=True)
+                return path, None, _audio_duration_seconds(path), False
+        except Exception as ex:
+            print("audio-to-Opus conversion failed:", ex, flush=True)
+            return path, None, _audio_duration_seconds(path), False
+    elif not is_ogg_opus and not ffmpeg:
+        print("ffmpeg not installed; cannot convert this codec to Telegram voice-note format", flush=True)
+        return path, None, _audio_duration_seconds(path), False
+
+    duration = _audio_duration_seconds(final_path)
+    waveform = _voice_waveform(final_path)
+    return final_path, waveform, duration, True
+
+
+def audio_document_attributes(m, file_path=None, voice=False, waveform=None, duration=None):
+    """Build Telegram audio metadata; voice=True creates the compact voice-message bubble."""
+    filename = (m.file.name or "") if getattr(m, "file", None) else ""
+    title = os.path.splitext(os.path.basename(filename))[0] if filename else None
+    if duration is None:
+        duration = _audio_duration_seconds(file_path) if file_path else 0
+    if voice:
+        return [DocumentAttributeAudio(
+            duration=max(0, int(duration or 0)),
+            voice=True,
+            waveform=waveform
+        )]
     attrs = list(getattr(m.document, "attributes", None) or [])
     if any(isinstance(a, DocumentAttributeAudio) for a in attrs):
         return attrs
     if not is_audio_file(m):
         return attrs
-    filename = (m.file.name or "") if getattr(m, "file", None) else ""
-    title = os.path.splitext(os.path.basename(filename))[0] if filename else None
-    duration = 0
-    # Mutagen is optional. When installed, use the real track duration instead of 0:00.
-    if file_path and os.path.isfile(file_path):
-        try:
-            from mutagen import File as MutagenFile
-            info = MutagenFile(file_path)
-            if info and getattr(info, "info", None):
-                duration = max(0, int(info.info.length))
-        except Exception:
-            pass
-    # A DocumentAttributeAudio makes Telegram display supported audio files with its
-    # built-in audio player instead of treating them as arbitrary downloadable files.
-    attrs.append(DocumentAttributeAudio(duration=duration, voice=False, title=title or None, performer=None))
-    return attrs
+    return [DocumentAttributeAudio(
+        duration=max(0, int(duration or 0)),
+        voice=False,
+        title=title or None,
+        performer=None
+    )]
 
 def is_pdf(m):
     d = m.document
@@ -716,13 +844,30 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
                     renamed = root + audio_ext
                     os.replace(audio_probe_path, renamed)
                     audio_probe_path = renamed
-            send_extra.update(
-                attributes=audio_document_attributes(ms[0], audio_probe_path),
-                force_document=False,
-            )
-            if audio_mime:
-                send_extra["mime_type"] = audio_mime
-            print(f"[AUDIO DETECTED] {audio_ext or 'audio'}; uploading with Telegram audio attributes", flush=True)
+            voice_path, waveform, voice_duration, can_voice = prepare_telegram_voice(audio_probe_path, tmp)
+            if can_voice:
+                audio_probe_path = voice_path
+                send_extra.update(
+                    attributes=audio_document_attributes(
+                        ms[0], audio_probe_path, voice=True,
+                        waveform=waveform, duration=voice_duration
+                    ),
+                    force_document=False,
+                    mime_type="audio/ogg"
+                )
+                print(
+                    f"[AUDIO DETECTED] {audio_ext or 'audio'}; sending as Telegram voice note "
+                    f"(duration={voice_duration}s, waveform={'yes' if waveform else 'unavailable'})",
+                    flush=True
+                )
+            else:
+                send_extra.update(
+                    attributes=audio_document_attributes(ms[0], audio_probe_path),
+                    force_document=False,
+                )
+                if audio_mime:
+                    send_extra["mime_type"] = audio_mime
+                print(f"[AUDIO DETECTED] {audio_ext or 'audio'}; sending as playable audio track (voice-note conversion unavailable)", flush=True)
 
     # Normal media still uses Telegram's server-side reference copy (no local upload).
     # Audio is deliberately uploaded with attributes to avoid it becoming a generic file.
@@ -764,7 +909,9 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
             if is_video(ms[0]):
                 kw2.update(attributes=ms[0].document.attributes, supports_streaming=True, force_document=False)
             elif is_audio_file(ms[0]) or force_audio_upload:
-                kw2.update(attributes=audio_document_attributes(ms[0], paths[0]), force_document=False)
+                # Preserve the voice=True attribute and generated waveform prepared above.
+                if "attributes" not in kw2:
+                    kw2.update(attributes=audio_document_attributes(ms[0], paths[0]), force_document=False)
             elif getattr(ms[0], "voice", False):
                 kw2.update(attributes=ms[0].document.attributes, force_document=False)
         await user.send_file(dst, paths if len(paths) > 1 else paths[0], caption=cap,
