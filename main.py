@@ -12,6 +12,7 @@ from cryptography.fernet import Fernet
 from telethon.errors import (FloodWaitError, MessageNotModifiedError, PhoneCodeExpiredError,
                              PhoneCodeInvalidError, PhoneNumberInvalidError, SessionPasswordNeededError)
 from telethon.sessions import StringSession
+from telethon.tl.types import DocumentAttributeAudio
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
@@ -351,6 +352,41 @@ def apply_wm(path, wm, logo_bytes):
 # ---- sending
 def is_video(m): return bool(m.video) and not m.gif
 
+AUDIO_EXTS = {".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".flac", ".wav", ".wma", ".amr", ".aiff", ".aif"}
+
+def is_audio_file(m):
+    """Recognize Telegram audio media and ordinary audio files sent as generic documents."""
+    if not getattr(m, "document", None) or getattr(m, "voice", False):
+        return False
+    mime = (getattr(m.document, "mime_type", "") or "").lower()
+    filename = (m.file.name or "") if getattr(m, "file", None) else ""
+    ext = os.path.splitext(filename)[1].lower()
+    return bool(getattr(m, "audio", False) or mime.startswith("audio/") or ext in AUDIO_EXTS)
+
+def audio_document_attributes(m, file_path=None):
+    """Preserve audio metadata; add Telegram's audio attribute if the source is a generic audio document."""
+    attrs = list(getattr(m.document, "attributes", None) or [])
+    if any(isinstance(a, DocumentAttributeAudio) for a in attrs):
+        return attrs
+    if not is_audio_file(m):
+        return attrs
+    filename = (m.file.name or "") if getattr(m, "file", None) else ""
+    title = os.path.splitext(os.path.basename(filename))[0] if filename else None
+    duration = 0
+    # Mutagen is optional. When installed, use the real track duration instead of 0:00.
+    if file_path and os.path.isfile(file_path):
+        try:
+            from mutagen import File as MutagenFile
+            info = MutagenFile(file_path)
+            if info and getattr(info, "info", None):
+                duration = max(0, int(info.info.length))
+        except Exception:
+            pass
+    # A DocumentAttributeAudio makes Telegram display supported audio files with its
+    # built-in audio player instead of treating them as arbitrary downloadable files.
+    attrs.append(DocumentAttributeAudio(duration=duration, voice=False, title=title or None, performer=None))
+    return attrs
+
 def is_pdf(m):
     d = m.document
     if not d: return False
@@ -644,8 +680,13 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
             base += (m.file.size or 0) if m.file else 0
         up_total = sum(os.path.getsize(x) for x in paths if os.path.exists(x))
         kw2 = dict(extra)
-        if len(paths) == 1 and is_video(ms[0]):          # keep it a streamable video, not a plain file
-            kw2.update(attributes=ms[0].document.attributes, supports_streaming=True)
+        if len(paths) == 1 and getattr(ms[0], "document", None):
+            if is_video(ms[0]):                          # keep it a streamable video, not a plain file
+                kw2.update(attributes=ms[0].document.attributes, supports_streaming=True, force_document=False)
+            elif is_audio_file(ms[0]):                   # MP3/M4A/etc. must remain Telegram audio, not a generic file
+                kw2.update(attributes=audio_document_attributes(ms[0], paths[0]), force_document=False)
+            elif getattr(ms[0], "voice", False):         # preserve voice-note metadata
+                kw2.update(attributes=ms[0].document.attributes, force_document=False)
         await user.send_file(dst, paths if len(paths) > 1 else paths[0], caption=cap,
                              progress_callback=pr.cb("⬆️ Uploading", up_total), **kw2)
         print(f"[RE-UPLOADED] {fmt_size(up_total)} (counts as Render bandwidth)", flush=True)
@@ -761,8 +802,10 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
                     pr = Progress(f"{name or '-'}: {(m.file.name if m.file and m.file.name else 'file')}  ->  {nm(dst)}")
                     try:
                         p = f if isinstance(f, str) else await fetch_media(m, tmp, pr, 0, fsz)
-                        await user.send_file(dst, p, caption=cap, thumb=tp, attributes=m.document.attributes,
-                                             supports_streaming=is_video(m), force_document=not is_video(m),
+                        attrs = audio_document_attributes(m, p) if is_audio_file(m) else m.document.attributes
+                        await user.send_file(dst, p, caption=cap, thumb=tp, attributes=attrs,
+                                             supports_streaming=is_video(m),
+                                             force_document=not (is_video(m) or is_audio_file(m) or getattr(m, "voice", False)),
                                              progress_callback=pr.cb("⬆️ Uploading", os.path.getsize(p) if os.path.exists(p) else fsz), **extra)
                     finally:
                         await pr.close()
