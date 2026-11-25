@@ -77,10 +77,13 @@ def bind(ctx, fn):
     return run
 NEVER = {777000}   # Telegram service chat (login codes) is never forwarded
 FILTER_TYPES = ["text", "forwards", "audio", "voice", "animation", "video", "photo", "caption",
-                "sticker", "document", "polls", "reply", "urls", "hashtag"]
+                "sticker", "document", "polls", "contact", "location", "venue", "dice", "game", "invoice",
+                "reply", "urls", "hashtag"]
 FILTER_NAMES = {"text": "Text", "forwards": "Forwards", "audio": "Audio", "voice": "Voicenotes", "animation": "Animations",
                 "video": "Videos", "photo": "Photos", "caption": "Caption", "sticker": "Stickers", "document": "Document",
-                "polls": "Polls", "reply": "Reply", "urls": "Urls", "hashtag": "Hashtag"}
+                "polls": "Polls", "contact": "Contacts", "location": "Locations", "venue": "Venues",
+                "dice": "Dice", "game": "Games", "invoice": "Invoices",
+                "reply": "Reply", "urls": "Urls", "hashtag": "Hashtag"}
 CLEAN_TYPES = ["audio", "video", "voice", "animation", "photo", "sticker", "document", "text", "caption"]
 ROUTE_DEFAULT = {"src": [], "dst": [], "private": False, "enabled": True,
                  "white": [], "black": [], "replace": [], "delay": 0, "skip": [], "sched": "",
@@ -150,6 +153,14 @@ async def save():
 
 # ---------------------------------------------------------------- forwarding logic
 def msg_type(m):
+    # Native Telegram message types must be identified before the generic text fallback.
+    if getattr(m, "poll", None): return "polls"
+    if getattr(m, "contact", None): return "contact"
+    if getattr(m, "venue", None): return "venue"
+    if getattr(m, "geo", None): return "location"
+    if getattr(m, "dice", None): return "dice"
+    if getattr(m, "game", None): return "game"
+    if getattr(m, "invoice", None): return "invoice"
     if m.gif: return "animation"
     if m.sticker: return "sticker"
     if m.voice: return "voice"
@@ -185,7 +196,7 @@ def tags_of(m):
     txt = m.message or ""
     if m.fwd_from: t.add("forwards")
     if m.is_reply: t.add("reply")
-    if m.poll: t.add("polls"); t.discard("text")
+    if msg_type(m) != "text": t.discard("text")
     if txt and (m.photo or m.document): t.add("caption")
     if URL_RE.search(txt) or any(type(x).__name__ in ("MessageEntityUrl", "MessageEntityTextUrl") for x in (m.entities or [])):
         t.add("urls")
@@ -1049,6 +1060,20 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
     dtopic = ((r or {}).get("dst_topics") or {}).get(str(dst))
     if dtopic and dtopic > 1: kw["reply_to"] = dtopic          # post inside that forum topic
     if not media:
+        # Polls, contacts, locations/live locations, venues, dice, games and invoices
+        # are native Telegram media, not files. Re-send them by forwarding the original
+        # Telegram message so the payload is preserved instead of being discarded.
+        native_types = {"polls", "contact", "location", "venue", "dice", "game", "invoice"}
+        native_msgs = [m for m in msgs if msg_type(m) in native_types]
+        if native_msgs:
+            await user.forward_messages(
+                dst, [m.id for m in native_msgs], from_peer=native_msgs[0].peer_id
+            )
+            # Keep any transformed/prefixed/footer text as a separate message.
+            original = (native_msgs[0].message or "").strip()
+            if text and text.strip() and text.strip() != original:
+                await user.send_message(dst, text, **kw)
+            return True
         if text.strip():
             await user.send_message(dst, text, **kw)
             return True
