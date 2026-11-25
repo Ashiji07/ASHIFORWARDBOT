@@ -12,7 +12,7 @@ from cryptography.fernet import Fernet
 from telethon.errors import (FloodWaitError, MessageNotModifiedError, PhoneCodeExpiredError,
                              PhoneCodeInvalidError, PhoneNumberInvalidError, SessionPasswordNeededError)
 from telethon.sessions import StringSession
-from telethon.tl.types import DocumentAttributeAudio
+from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
@@ -153,8 +153,8 @@ def msg_type(m):
     if m.gif: return "animation"
     if m.sticker: return "sticker"
     if m.voice: return "voice"
-    if m.audio: return "audio"
-    if m.video or m.video_note: return "video"
+    if is_video(m) or getattr(m, "video_note", False): return "video"
+    if m.audio or is_audio_file(m): return "audio"
     if m.photo: return "photo"
     if m.document: return "document"
     return "text"
@@ -350,12 +350,28 @@ def apply_wm(path, wm, logo_bytes):
     return out
 
 # ---- sending
-def is_video(m): return bool(m.video) and not m.gif
-
+VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".mpeg", ".mpg", ".3gp", ".ts", ".m2ts"}
 AUDIO_EXTS = {".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".flac", ".wav", ".wma", ".amr", ".aiff", ".aif"}
 
+def is_video(m):
+    """Identify video media/documents before audio sniffing or voice-note conversion."""
+    if getattr(m, "gif", False):
+        return False
+    if bool(getattr(m, "video", False)) or bool(getattr(m, "video_note", False)):
+        return True
+    doc = getattr(m, "document", None)
+    if not doc:
+        return False
+    mime = (getattr(doc, "mime_type", "") or "").lower()
+    if mime.startswith("video/"):
+        return True
+    filename = (m.file.name or "") if getattr(m, "file", None) else ""
+    if os.path.splitext(filename)[1].lower() in VIDEO_EXTS:
+        return True
+    return any(isinstance(a, DocumentAttributeVideo) for a in (getattr(doc, "attributes", None) or []))
+
 def sniff_audio_file(path):
-    """Detect common audio containers from file contents, even when the filename has no extension."""
+    """Detect unambiguous audio signatures. ISO-BMFF/MP4 ftyp is intentionally NOT audio-specific."""
     try:
         with open(path, "rb") as f:
             head = f.read(64)
@@ -369,22 +385,59 @@ def sniff_audio_file(path):
         return (".flac", "audio/flac")
     if head.startswith(b"RIFF") and head[8:12] == b"WAVE":
         return (".wav", "audio/wav")
-    if len(head) >= 12 and head[4:8] == b"ftyp":
-        return (".m4a", "audio/mp4")
     if len(head) > 2 and head[0] == 0xFF and (head[1] & 0xF6) == 0xF0:
         return (".aac", "audio/aac")
     return None
 
+def probe_media_streams(path):
+    """Use ffprobe to distinguish MP4 video from M4A audio and other extensionless containers."""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return {"video": False, "audio": False, "duration": 0, "width": 0, "height": 0}
+    try:
+        result = subprocess.run(
+            [ffprobe, "-v", "error", "-show_entries", "stream=codec_type,width,height:format=duration",
+             "-of", "json", path], capture_output=True, text=True, timeout=30
+        )
+        if result.returncode != 0:
+            return {"video": False, "audio": False, "duration": 0, "width": 0, "height": 0}
+        data = json.loads(result.stdout or "{}")
+        streams = data.get("streams") or []
+        vs = next((x for x in streams if x.get("codec_type") == "video"), {})
+        has_audio = any(x.get("codec_type") == "audio" for x in streams)
+        try: duration = max(0, float((data.get("format") or {}).get("duration") or 0))
+        except (TypeError, ValueError): duration = 0
+        return {"video": bool(vs), "audio": has_audio, "duration": int(duration),
+                "width": int(vs.get("width") or 0), "height": int(vs.get("height") or 0)}
+    except Exception as ex:
+        print("ffprobe media detection failed:", ex, flush=True)
+        return {"video": False, "audio": False, "duration": 0, "width": 0, "height": 0}
 
 def is_audio_file(m):
-    """Recognize Telegram audio media and ordinary audio files sent as generic documents."""
-    if not getattr(m, "document", None) or getattr(m, "voice", False):
+    """Recognize audio, explicitly excluding video containers and video documents."""
+    if is_video(m) or not getattr(m, "document", None) or getattr(m, "voice", False):
         return False
     mime = (getattr(m.document, "mime_type", "") or "").lower()
     filename = (m.file.name or "") if getattr(m, "file", None) else ""
     ext = os.path.splitext(filename)[1].lower()
     return bool(getattr(m, "audio", False) or mime.startswith("audio/") or ext in AUDIO_EXTS)
 
+def video_document_attributes(m, path):
+    """Preserve existing video attributes or construct streaming metadata from ffprobe."""
+    attrs = list(getattr(m.document, "attributes", None) or [])
+    if any(isinstance(a, DocumentAttributeVideo) for a in attrs):
+        return attrs
+    info = probe_media_streams(path)
+    if not info["video"]:
+        return attrs
+    attrs.append(DocumentAttributeVideo(
+        duration=max(0, int(info["duration"])),
+        w=max(1, int(info["width"])),
+        h=max(1, int(info["height"])),
+        round_message=False,
+        supports_streaming=True
+    ))
+    return attrs
 
 def _audio_duration_seconds(path):
     """Read duration with ffprobe first, then Mutagen as a fallback."""
@@ -808,26 +861,49 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
     audio_mime = None
     audio_ext = None
     force_audio_upload = False
+    force_video_upload = False
+    video_info = None
 
-    # Telegram documents without an extension/MIME can still contain audio (for example
-    # an Ogg/Opus file named only "audio_1692"). Inspect the actual bytes in that case.
+    # Explicit video indicators always win. For extensionless/generic documents, inspect
+    # streams with ffprobe; never classify MP4 merely from its shared 'ftyp' signature.
     if len(ms) == 1 and getattr(ms[0], "document", None) and not getattr(ms[0], "voice", False):
         source = ms[0]
-        if is_audio_file(source):
+        if is_video(source):
+            force_video_upload = True
+        elif is_audio_file(source):
             force_audio_upload = True
         else:
             mime = (getattr(source.document, "mime_type", "") or "").lower()
             filename = (source.file.name or "") if getattr(source, "file", None) else ""
             ext = os.path.splitext(filename)[1].lower()
-            if not mime.startswith("audio/") and ext not in AUDIO_EXTS:
+            if not mime.startswith(("audio/", "video/")) and ext not in (AUDIO_EXTS | VIDEO_EXTS):
                 try:
                     audio_probe_path = await user.download_media(source, file=tmp + "/")
-                    detected = sniff_audio_file(audio_probe_path) if audio_probe_path else None
-                    if detected:
-                        audio_ext, audio_mime = detected
+                    video_info = probe_media_streams(audio_probe_path) if audio_probe_path else None
+                    if video_info and video_info["video"]:
+                        force_video_upload = True
+                    elif video_info and video_info["audio"]:
+                        detected = sniff_audio_file(audio_probe_path) if audio_probe_path else None
+                        audio_ext, audio_mime = detected or (None, None)
                         force_audio_upload = True
                 except Exception as probe_error:
-                    print("audio content detection failed:", probe_error, flush=True)
+                    print("media content detection failed:", probe_error, flush=True)
+
+    if force_video_upload:
+        if not audio_probe_path:
+            audio_probe_path = await user.download_media(ms[0], file=tmp + "/")
+        if audio_probe_path:
+            video_info = video_info or probe_media_streams(audio_probe_path)
+            if not video_info.get("video"):
+                # If ffprobe is unavailable, keep the media as a document rather than mis-send as audio.
+                send_extra["force_document"] = True
+            else:
+                send_extra.update(
+                    attributes=video_document_attributes(ms[0], audio_probe_path),
+                    supports_streaming=True,
+                    force_document=False
+                )
+            print("[VIDEO DETECTED] re-uploading with video attributes and streaming enabled", flush=True)
 
     if force_audio_upload:
         # Re-upload audio instead of copying a generic document reference, so Telegram
@@ -871,7 +947,7 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
 
     # Normal media still uses Telegram's server-side reference copy (no local upload).
     # Audio is deliberately uploaded with attributes to avoid it becoming a generic file.
-    if not force_audio_upload:
+    if not force_audio_upload and not force_video_upload:
         try:
             await user.send_file(dst, f, caption=cap, **send_extra)
             print(f"[REFERENCE SUCCESS] destination={dst} file={name or 'media'} sent by reference (no upload)", flush=True)
@@ -883,6 +959,8 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
             if await is_protected(ms[0]):
                 first_err = f"source chat has 'Restrict saving content' ON ({first_err})"
             print(f"[REFERENCE FAILED] destination={dst} file={name or 'media'}; re-uploading: {first_err}", flush=True)
+    elif force_video_upload:
+        first_err = "video re-upload required to apply Telegram video/streaming attributes"
     else:
         first_err = "audio re-upload required to apply Telegram audio metadata"
 
@@ -906,8 +984,10 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
         up_total = sum(os.path.getsize(x) for x in paths if os.path.exists(x))
         kw2 = dict(send_extra)
         if len(paths) == 1 and getattr(ms[0], "document", None):
-            if is_video(ms[0]):
-                kw2.update(attributes=ms[0].document.attributes, supports_streaming=True, force_document=False)
+            if is_video(ms[0]) or force_video_upload:
+                if "attributes" not in kw2:
+                    kw2["attributes"] = video_document_attributes(ms[0], paths[0])
+                kw2.update(supports_streaming=True, force_document=False)
             elif is_audio_file(ms[0]) or force_audio_upload:
                 # Preserve the voice=True attribute and generated waveform prepared above.
                 if "attributes" not in kw2:
@@ -926,7 +1006,7 @@ def is_img_candidate(m):
     """A document that MAY be a picture sent as a FILE (download arrow, no preview). Many such files carry a generic
     mime type (application/octet-stream) and no extension, so the real check is done on the file's first bytes."""
     d = m.document
-    if not d or m.photo or m.gif or m.sticker or m.video: return False
+    if not d or m.photo or m.gif or m.sticker or is_video(m): return False
     if (d.size or 0) > 10 * 1024 * 1024: return False            # Telegram photos are limited to 10 MB
     mt = (d.mime_type or "").lower()
     if mt not in ("", "application/octet-stream") and mt not in ("image/jpeg", "image/jpg", "image/png", "image/webp"): return False
@@ -1029,7 +1109,12 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
                     pr = Progress(f"{name or '-'}: {(m.file.name if m.file and m.file.name else 'file')}  ->  {nm(dst)}")
                     try:
                         p = f if isinstance(f, str) else await fetch_media(m, tmp, pr, 0, fsz)
-                        attrs = audio_document_attributes(m, p) if is_audio_file(m) else m.document.attributes
+                        if is_video(m):
+                            attrs = video_document_attributes(m, p)
+                        elif is_audio_file(m):
+                            attrs = audio_document_attributes(m, p)
+                        else:
+                            attrs = m.document.attributes
                         await user.send_file(dst, p, caption=cap, thumb=tp, attributes=attrs,
                                              supports_streaming=is_video(m),
                                              force_document=not (is_video(m) or is_audio_file(m) or getattr(m, "voice", False)),
