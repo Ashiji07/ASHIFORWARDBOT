@@ -157,7 +157,10 @@ def msg_type(m):
     # checking only convenience properties (m.poll/m.geo/...) misses some versions.
     media_obj = getattr(m, "media", None)
     media_class = type(media_obj).__name__ if media_obj is not None else ""
-    if media_class in ("MessageMediaPoll",) or getattr(m, "poll", None): return "polls"
+    media_class_l = media_class.lower()
+    # Be tolerant of Telethon layer/class-name variations. Polls are represented
+    # by MessageMediaPoll; inspect both the media wrapper and convenience fields.
+    if "poll" in media_class_l or getattr(m, "poll", None) or getattr(media_obj, "poll", None): return "polls"
     if media_class in ("MessageMediaContact",) or getattr(m, "contact", None): return "contact"
     if media_class in ("MessageMediaVenue",) or getattr(m, "venue", None): return "venue"
     if media_class in ("MessageMediaGeo", "MessageMediaGeoLive") or getattr(m, "geo", None): return "location"
@@ -1188,6 +1191,18 @@ async def deliver(r, msgs, text0, prefix, name="", tries=5):
         ok, why, moved = False, "Telegram flood limit - could not send even after waiting", False
         for _ in range(tries):
             try:
+                # Diagnostic for native Telegram payloads (poll/contact/location).
+                # These lines appear in Render Logs and help identify unsupported
+                # Telethon media wrappers without turning a skipped message into a crash.
+                for _m in msgs:
+                    _media = getattr(_m, "media", None)
+                    _media_name = type(_media).__name__ if _media is not None else "None"
+                    if "poll" in _media_name.lower() or getattr(_m, "poll", None):
+                        print("NATIVE_MEDIA_DEBUG:", "id=", getattr(_m, "id", None),
+                              "message_type=", type(_m).__name__,
+                              "media_type=", _media_name,
+                              "msg_type=", msg_type(_m),
+                              "has_text=", bool(getattr(_m, "message", None)))
                 ok = bool(await send_one(dst, msgs, text, ents, r, name))
                 if not ok: why = ("nothing to send: no text/file left (poll, contact, location etc., or everything was "
                                   "removed by Cleaner / Remove Lines / Transformation)")
