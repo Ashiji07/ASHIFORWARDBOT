@@ -153,14 +153,17 @@ async def save():
 
 # ---------------------------------------------------------------- forwarding logic
 def msg_type(m):
-    # Native Telegram message types must be identified before the generic text fallback.
-    if getattr(m, "poll", None): return "polls"
-    if getattr(m, "contact", None): return "contact"
-    if getattr(m, "venue", None): return "venue"
-    if getattr(m, "geo", None): return "location"
-    if getattr(m, "dice", None): return "dice"
-    if getattr(m, "game", None): return "game"
-    if getattr(m, "invoice", None): return "invoice"
+    # Telethon exposes several native message payloads through Message.media;
+    # checking only convenience properties (m.poll/m.geo/...) misses some versions.
+    media_obj = getattr(m, "media", None)
+    media_class = type(media_obj).__name__ if media_obj is not None else ""
+    if media_class in ("MessageMediaPoll",) or getattr(m, "poll", None): return "polls"
+    if media_class in ("MessageMediaContact",) or getattr(m, "contact", None): return "contact"
+    if media_class in ("MessageMediaVenue",) or getattr(m, "venue", None): return "venue"
+    if media_class in ("MessageMediaGeo", "MessageMediaGeoLive") or getattr(m, "geo", None): return "location"
+    if media_class == "MessageMediaDice" or getattr(m, "dice", None): return "dice"
+    if media_class == "MessageMediaGame" or getattr(m, "game", None): return "game"
+    if media_class == "MessageMediaInvoice" or getattr(m, "invoice", None): return "invoice"
     if m.gif: return "animation"
     if m.sticker: return "sticker"
     if m.voice: return "voice"
@@ -1066,9 +1069,10 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
         native_types = {"polls", "contact", "location", "venue", "dice", "game", "invoice"}
         native_msgs = [m for m in msgs if msg_type(m) in native_types]
         if native_msgs:
-            await user.forward_messages(
-                dst, [m.id for m in native_msgs], from_peer=native_msgs[0].peer_id
-            )
+            # Use the actual Message objects: this lets Telethon resolve the source
+            # peer reliably for channels, groups, and private chats.
+            for native_msg in native_msgs:
+                await user.forward_messages(dst, native_msg, from_peer=native_msg.peer_id)
             # Keep any transformed/prefixed/footer text as a separate message.
             original = (native_msgs[0].message or "").strip()
             if text and text.strip() and text.strip() != original:
