@@ -626,19 +626,32 @@ def poll_text(m, r, prefix=""):
     return "\n".join(lines)
 
 async def send_poll(dst, m, r, prefix, kw):
-    pkw = {k: v for k, v in kw.items() if k == "reply_to"}
+    """Copy a poll. When 'Sender name' is on, the name goes in its own line ABOVE the poll (a polls can't have a caption):
+    a short message '👤 Name' is sent first and the poll is attached to it as a reply, so they always stay together."""
+    pkw = {k: v for k, v in kw.items() if k == "reply_to"}       # forum topic, if any
+    header_sent, ppkw = False, dict(pkw)
+    name = prefix.strip()
+    if name:
+        if name.startswith("[") and name.endswith("]"): name = name[1:-1]
+        try:
+            hdr = await user.send_message(dst, f"👤 {name}", parse_mode=None, **pkw)
+            ppkw, header_sent = {"reply_to": hdr.id}, True
+        except FloodWaitError:
+            raise
+        except Exception as ex:
+            print("poll sender line failed:", type(ex).__name__, ex, flush=True)
     last = None
     for anon, regular in ((False, False), (True, False), (True, True)):    # as is -> anonymous (channels) -> plain poll
         try:
-            await user.send_file(dst, poll_media(m, r, prefix, anon, regular), **pkw)
+            await user.send_file(dst, poll_media(m, r, "", anon, regular), **ppkw)
             return True
         except FloodWaitError:
             raise
         except Exception as ex:
             last = ex
             print(f"poll copy failed (anonymous={anon}, plain={regular}): {type(ex).__name__}: {ex}", flush=True)
-    await user.send_message(dst, poll_text(m, r, prefix) + f"\n\n(could not be copied as a real poll: {type(last).__name__})",
-                            parse_mode=None, **pkw)
+    await user.send_message(dst, poll_text(m, r, "" if header_sent else prefix) + f"\n\n(could not be copied as a real poll: {type(last).__name__})",
+                            parse_mode=None, **ppkw)
     return True
 
 def is_pdf(m):
@@ -1210,7 +1223,7 @@ async def deliver(r, msgs, text0, prefix, name="", tries=5):
     return all_ok
 
 # ---- Clone (copy history oldest -> newest using the redirection's own rules)
-CLONE_PAUSE = float(os.environ.get("CLONE_PAUSE", "0.5"))
+CLONE_PAUSE = float(os.environ.get("CLONE_PAUSE", "1.5"))
 
 async def clone_send(name, r, msgs, st):
     first = msgs[0]
@@ -1674,7 +1687,7 @@ async def route_menu(e, feat, name):
         text = (f"Setup Menu: {name}\n{describe(r)}\nStatus: {'ON' if r['enabled'] else 'OFF'}\n\n"
                 "Redirection: change sources/destinations.\nFilters: ignore messages by type.\n"
                 "Cleaner: remove content from messages instead of ignoring them.\n"
-                "Sender name: puts [Name] before each message (Default = private chats only).")
+                "Sender name: puts [Name] before each message, and a 👤 Name line above polls (Default = private chats only).")
         rows = [[B("Redirection »", f"g:edit:{name}"), B("Filters »", f"r:filters:{name}"), B("Cleaner »", f"r:clean:{name}")],
                 [B("Transformation »", f"r:replace:{name}"), B("Remove Lines »", f"r:rmlines:{name}")],
                 [B("Whitelist »", f"r:white:{name}"), B("Blacklist »", f"r:black:{name}")],
