@@ -199,7 +199,7 @@ def topic_of(m):
 
 def skip_reason(r, m):
     """None = forward it. 'silent' = skip without telling the user. Otherwise a human-readable reason."""
-    text = m.message or ""
+    text = m.message or (poll_plain(m) if getattr(m, "poll", None) else "")
     hit = set(r["skip"]) & tags_of(m)
     if hit: return "filter is On for: " + ", ".join(sorted(hit))
     wanted = (r.get("topics") or {}).get(str(m.chat_id))
@@ -599,6 +599,14 @@ def _pmk(orig, new):
 
 def _flag(v): return True if v else None
 
+def poll_plain(m):
+    """Question + options as plain text, so Whitelist / Blacklist rules can match polls (they have no message text)."""
+    try:
+        p = m.poll.poll
+        return "\n".join([_ptxt(p.question)] + [_ptxt(a.text) for a in p.answers])
+    except Exception:
+        return ""
+
 def poll_media(m, r, prefix="", anonymous=False, regular=False):
     from telethon.tl.types import InputMediaPoll, Poll, PollAnswer
     mp = m.poll; p = mp.poll
@@ -625,22 +633,22 @@ def poll_text(m, r, prefix=""):
     lines += [f"{i}. {transform(r, _ptxt(a.text))}" for i, a in enumerate(p.answers, 1)]
     return "\n".join(lines)
 
-async def send_poll(dst, m, r, prefix, kw):
+async def send_poll(dst, m, r, prefix, kw, name=""):
     """Copy a poll. When 'Sender name' is on, the name goes in its own line ABOVE the poll (a polls can't have a caption):
     a short message '👤 Name' is sent first and the poll is attached to it as a reply, so they always stay together."""
     pkw = {k: v for k, v in kw.items() if k == "reply_to"}       # forum topic, if any
     header_sent, ppkw = False, dict(pkw)
-    name = prefix.strip()
-    if name:
-        if name.startswith("[") and name.endswith("]"): name = name[1:-1]
+    who = prefix.strip()                       # NOT 'name': that is the redirection's name, used in the notice below
+    if who:
+        if who.startswith("[") and who.endswith("]"): who = who[1:-1]
         try:
-            hdr = await user.send_message(dst, f"👤 {name}", parse_mode=None, **pkw)
+            hdr = await user.send_message(dst, f"↪️ {who}" if who.startswith("Forwarded from ") else f"👤 {who}", parse_mode=None, **pkw)
             ppkw, header_sent = {"reply_to": hdr.id}, True
         except FloodWaitError:
             raise
         except Exception as ex:
             print("poll sender line failed:", type(ex).__name__, ex, flush=True)
-    last = None
+    last = first_err = None
     for anon, regular in ((False, False), (True, False), (True, True)):    # as is -> anonymous (channels) -> plain poll
         try:
             await user.send_file(dst, poll_media(m, r, "", anon, regular), **ppkw)
@@ -649,9 +657,17 @@ async def send_poll(dst, m, r, prefix, kw):
             raise
         except Exception as ex:
             last = ex
+            first_err = first_err or ex            # the first refusal is the most telling one
             print(f"poll copy failed (anonymous={anon}, plain={regular}): {type(ex).__name__}: {ex}", flush=True)
     await user.send_message(dst, poll_text(m, r, "" if header_sent else prefix) + f"\n\n(could not be copied as a real poll: {type(last).__name__})",
                             parse_mode=None, **ppkw)
+    # tell the user WHY Telegram refused (e.g. the destination group doesn't let members send polls)
+    why = f"{type(first_err).__name__}: {first_err}"
+    hint = ""
+    if any(k in why.upper() for k in ("POLL", "RIGHT", "FORBIDDEN", "PERMISSION", "ADMIN")):
+        hint = " - check that your account is allowed to send polls in the destination chat"
+    await notify_skip(name, [m], f"Telegram refused to create the poll ({why}){hint}. A text copy was sent instead.",
+                      dst, title="⚠️ Poll sent as text")
     return True
 
 def is_pdf(m):
@@ -1077,7 +1093,7 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
     dtopic = ((r or {}).get("dst_topics") or {}).get(str(dst))
     if dtopic and dtopic > 1: kw["reply_to"] = dtopic          # post inside that forum topic
     if len(msgs) == 1 and getattr(msgs[0], "poll", None):       # a poll: copy it as a poll
-        return await send_poll(dst, msgs[0], r or {"replace": []}, text, kw)
+        return await send_poll(dst, msgs[0], r or {"replace": []}, text, kw, name)
     if not media:
         if text.strip():
             await user.send_message(dst, text, **kw)
@@ -1291,6 +1307,22 @@ def start_clone(name, start, stop):
     clones[name]["task"] = asyncio.create_task(run_clone(name, start, stop))
     return "Clone started. I'll message you when it finishes."
 
+def _ename(e_):
+    return (getattr(e_, "title", None) or " ".join(filter(None, [getattr(e_, "first_name", ""), getattr(e_, "last_name", "")]))
+            or getattr(e_, "username", None) or "")
+
+async def forward_origin(m):
+    """Name of the original author when the message is itself a forward ('Forwarded from X'), else None."""
+    if not getattr(m, "fwd_from", None): return None
+    f = getattr(m, "forward", None)
+    name = getattr(getattr(f, "original_fwd", None), "from_name", None) or getattr(m.fwd_from, "from_name", None)
+    if name: return name
+    for getter in ("get_sender", "get_chat"):
+        try: ent = await getattr(f, getter)()
+        except Exception: ent = None
+        if ent and _ename(ent): return _ename(ent)
+    return None
+
 async def sender_label(m):
     """Name to show for a message: the channel signature, else the sender's name, else the chat's name."""
     pa = getattr(m, "post_author", None)
@@ -1315,7 +1347,8 @@ async def sender_prefix(r, first):
         nm_ = " ".join(filter(None, [getattr(chat, "first_name", ""), getattr(chat, "last_name", "")])) or "Unknown"
         return f"[{nm_}] "
     if not want: return ""
-    return f"[{await sender_label(first)}] "
+    orig = await forward_origin(first)
+    return f"[Forwarded from {orig}] " if orig else f"[{await sender_label(first)}] "
 
 async def _job(name, msgs, coro):
     try: await coro
@@ -1687,7 +1720,8 @@ async def route_menu(e, feat, name):
         text = (f"Setup Menu: {name}\n{describe(r)}\nStatus: {'ON' if r['enabled'] else 'OFF'}\n\n"
                 "Redirection: change sources/destinations.\nFilters: ignore messages by type.\n"
                 "Cleaner: remove content from messages instead of ignoring them.\n"
-                "Sender name: puts [Name] before each message, and a 👤 Name line above polls (Default = private chats only).")
+                "Sender name: puts [Name] before each message, and a 👤 Name line above polls. Forwarded messages show\n"
+                "the original author (Forwarded from X). Default = private chats only.")
         rows = [[B("Redirection »", f"g:edit:{name}"), B("Filters »", f"r:filters:{name}"), B("Cleaner »", f"r:clean:{name}")],
                 [B("Transformation »", f"r:replace:{name}"), B("Remove Lines »", f"r:rmlines:{name}")],
                 [B("Whitelist »", f"r:white:{name}"), B("Blacklist »", f"r:black:{name}")],
