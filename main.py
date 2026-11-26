@@ -1210,7 +1210,7 @@ async def deliver(r, msgs, text0, prefix, name="", tries=5):
     return all_ok
 
 # ---- Clone (copy history oldest -> newest using the redirection's own rules)
-CLONE_PAUSE = float(os.environ.get("CLONE_PAUSE", "1.5"))
+CLONE_PAUSE = float(os.environ.get("CLONE_PAUSE", "0.5"))
 
 async def clone_send(name, r, msgs, st):
     first = msgs[0]
