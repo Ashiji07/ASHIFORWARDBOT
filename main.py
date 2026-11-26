@@ -12,7 +12,7 @@ from cryptography.fernet import Fernet
 from telethon.errors import (FloodWaitError, MessageNotModifiedError, PhoneCodeExpiredError,
                              PhoneCodeInvalidError, PhoneNumberInvalidError, SessionPasswordNeededError)
 from telethon.sessions import StringSession
-from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
+from telethon.tl.types import DocumentAttributeAudio
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
@@ -77,17 +77,14 @@ def bind(ctx, fn):
     return run
 NEVER = {777000}   # Telegram service chat (login codes) is never forwarded
 FILTER_TYPES = ["text", "forwards", "audio", "voice", "animation", "video", "photo", "caption",
-                "sticker", "document", "polls", "contact", "location", "venue", "dice", "game", "invoice",
-                "reply", "urls", "hashtag"]
+                "sticker", "document", "polls", "reply", "urls", "hashtag"]
 FILTER_NAMES = {"text": "Text", "forwards": "Forwards", "audio": "Audio", "voice": "Voicenotes", "animation": "Animations",
                 "video": "Videos", "photo": "Photos", "caption": "Caption", "sticker": "Stickers", "document": "Document",
-                "polls": "Polls", "contact": "Contacts", "location": "Locations", "venue": "Venues",
-                "dice": "Dice", "game": "Games", "invoice": "Invoices",
-                "reply": "Reply", "urls": "Urls", "hashtag": "Hashtag"}
+                "polls": "Polls", "reply": "Reply", "urls": "Urls", "hashtag": "Hashtag"}
 CLEAN_TYPES = ["audio", "video", "voice", "animation", "photo", "sticker", "document", "text", "caption"]
 ROUTE_DEFAULT = {"src": [], "dst": [], "private": False, "enabled": True,
                  "white": [], "black": [], "replace": [], "delay": 0, "skip": [], "sched": "",
-                 "rmlines": [], "users": None, "wm": None, "clean": [], "topics": {}, "dst_topics": {}, "footer": "", "thumb": None}
+                 "rmlines": [], "users": None, "wm": None, "clean": [], "topics": {}, "dst_topics": {}, "footer": "", "thumb": None, "sender": None}
 MARK = "#TELEFEED_CFG\n"
 
 # ---------------------------------------------------------------- persistence
@@ -153,25 +150,11 @@ async def save():
 
 # ---------------------------------------------------------------- forwarding logic
 def msg_type(m):
-    # Telethon exposes several native message payloads through Message.media;
-    # checking only convenience properties (m.poll/m.geo/...) misses some versions.
-    media_obj = getattr(m, "media", None)
-    media_class = type(media_obj).__name__ if media_obj is not None else ""
-    media_class_l = media_class.lower()
-    # Be tolerant of Telethon layer/class-name variations. Polls are represented
-    # by MessageMediaPoll; inspect both the media wrapper and convenience fields.
-    if "poll" in media_class_l or getattr(m, "poll", None) or getattr(media_obj, "poll", None): return "polls"
-    if media_class in ("MessageMediaContact",) or getattr(m, "contact", None): return "contact"
-    if media_class in ("MessageMediaVenue",) or getattr(m, "venue", None): return "venue"
-    if media_class in ("MessageMediaGeo", "MessageMediaGeoLive") or getattr(m, "geo", None): return "location"
-    if media_class == "MessageMediaDice" or getattr(m, "dice", None): return "dice"
-    if media_class == "MessageMediaGame" or getattr(m, "game", None): return "game"
-    if media_class == "MessageMediaInvoice" or getattr(m, "invoice", None): return "invoice"
     if m.gif: return "animation"
     if m.sticker: return "sticker"
     if m.voice: return "voice"
-    if is_video(m) or getattr(m, "video_note", False): return "video"
-    if m.audio or is_audio_file(m): return "audio"
+    if m.audio: return "audio"
+    if m.video or m.video_note: return "video"
     if m.photo: return "photo"
     if m.document: return "document"
     return "text"
@@ -202,7 +185,7 @@ def tags_of(m):
     txt = m.message or ""
     if m.fwd_from: t.add("forwards")
     if m.is_reply: t.add("reply")
-    if msg_type(m) != "text": t.discard("text")
+    if m.poll: t.add("polls"); t.discard("text")
     if txt and (m.photo or m.document): t.add("caption")
     if URL_RE.search(txt) or any(type(x).__name__ in ("MessageEntityUrl", "MessageEntityTextUrl") for x in (m.entities or [])):
         t.add("urls")
@@ -367,28 +350,15 @@ def apply_wm(path, wm, logo_bytes):
     return out
 
 # ---- sending
-VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".mpeg", ".mpg", ".3gp", ".ts", ".m2ts"}
-AUDIO_EXTS = {".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".flac", ".wav", ".wma", ".amr", ".aiff", ".aif"}
+def is_video(m): return bool(m.video) and not m.gif
 
-def is_video(m):
-    """Identify video media/documents before audio sniffing or voice-note conversion."""
-    if getattr(m, "gif", False):
-        return False
-    if bool(getattr(m, "video", False)) or bool(getattr(m, "video_note", False)):
-        return True
-    doc = getattr(m, "document", None)
-    if not doc:
-        return False
-    mime = (getattr(doc, "mime_type", "") or "").lower()
-    if mime.startswith("video/"):
-        return True
-    filename = (m.file.name or "") if getattr(m, "file", None) else ""
-    if os.path.splitext(filename)[1].lower() in VIDEO_EXTS:
-        return True
-    return any(isinstance(a, DocumentAttributeVideo) for a in (getattr(doc, "attributes", None) or []))
+AUDIO_EXTS = {".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".flac", ".wav", ".wma", ".amr", ".aiff", ".aif"}
+AUDIO_MIME_EXT = {"audio/mpeg": ".mp3", "audio/mp3": ".mp3", "audio/mp4": ".m4a", "audio/x-m4a": ".m4a", "audio/m4a": ".m4a",
+                  "audio/aac": ".aac", "audio/ogg": ".ogg", "audio/opus": ".ogg", "audio/flac": ".flac",
+                  "audio/wav": ".wav", "audio/x-wav": ".wav"}
 
 def sniff_audio_file(path):
-    """Detect unambiguous audio signatures. ISO-BMFF/MP4 ftyp is intentionally NOT audio-specific."""
+    """Detect common audio containers from file contents, even when the filename has no extension."""
     try:
         with open(path, "rb") as f:
             head = f.read(64)
@@ -402,59 +372,70 @@ def sniff_audio_file(path):
         return (".flac", "audio/flac")
     if head.startswith(b"RIFF") and head[8:12] == b"WAVE":
         return (".wav", "audio/wav")
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        # MP4 *videos* use the very same container, so only the real audio brands count.
+        # Never guess for isom / mp41 / mp42 / avc1 ... (those are normally videos).
+        if head[8:12] in (b"M4A ", b"M4B ", b"M4P ", b"F4A "):
+            return (".m4a", "audio/mp4")
+        return None
     if len(head) > 2 and head[0] == 0xFF and (head[1] & 0xF6) == 0xF0:
         return (".aac", "audio/aac")
     return None
 
-def probe_media_streams(path):
-    """Use ffprobe to distinguish MP4 video from M4A audio and other extensionless containers."""
-    ffprobe = shutil.which("ffprobe")
-    if not ffprobe:
-        return {"video": False, "audio": False, "duration": 0, "width": 0, "height": 0}
-    try:
-        result = subprocess.run(
-            [ffprobe, "-v", "error", "-show_entries", "stream=codec_type,width,height:format=duration",
-             "-of", "json", path], capture_output=True, text=True, timeout=30
-        )
-        if result.returncode != 0:
-            return {"video": False, "audio": False, "duration": 0, "width": 0, "height": 0}
-        data = json.loads(result.stdout or "{}")
-        streams = data.get("streams") or []
-        vs = next((x for x in streams if x.get("codec_type") == "video"), {})
-        has_audio = any(x.get("codec_type") == "audio" for x in streams)
-        try: duration = max(0, float((data.get("format") or {}).get("duration") or 0))
-        except (TypeError, ValueError): duration = 0
-        return {"video": bool(vs), "audio": has_audio, "duration": int(duration),
-                "width": int(vs.get("width") or 0), "height": int(vs.get("height") or 0)}
-    except Exception as ex:
-        print("ffprobe media detection failed:", ex, flush=True)
-        return {"video": False, "audio": False, "duration": 0, "width": 0, "height": 0}
 
 def is_audio_file(m):
-    """Recognize audio, explicitly excluding video containers and video documents."""
-    if is_video(m) or not getattr(m, "document", None) or getattr(m, "voice", False):
+    """Recognize Telegram audio media and ordinary audio files sent as documents. Videos, GIFs, photos and stickers are never audio."""
+    if not getattr(m, "document", None) or getattr(m, "voice", False):
+        return False
+    if (getattr(m, "video", None) or getattr(m, "video_note", None) or getattr(m, "gif", None)
+            or getattr(m, "sticker", None) or getattr(m, "photo", None)):
         return False
     mime = (getattr(m.document, "mime_type", "") or "").lower()
+    if mime.startswith(("video/", "image/")):
+        return False
     filename = (m.file.name or "") if getattr(m, "file", None) else ""
     ext = os.path.splitext(filename)[1].lower()
     return bool(getattr(m, "audio", False) or mime.startswith("audio/") or ext in AUDIO_EXTS)
 
-def video_document_attributes(m, path):
-    """Preserve existing video attributes or construct streaming metadata from ffprobe."""
-    attrs = list(getattr(m.document, "attributes", None) or [])
-    if any(isinstance(a, DocumentAttributeVideo) for a in attrs):
-        return attrs
-    info = probe_media_streams(path)
-    if not info["video"]:
-        return attrs
-    attrs.append(DocumentAttributeVideo(
-        duration=max(0, int(info["duration"])),
-        w=max(1, int(info["width"])),
-        h=max(1, int(info["height"])),
-        round_message=False,
-        supports_streaming=True
-    ))
-    return attrs
+
+async def probe_is_audio(m):
+    """Look at only the first 64 KB of a document (never the whole file) to see whether it is audio."""
+    try:
+        buf = b""
+        async for chunk in user.iter_download(m.media, offset=0, limit=1, request_size=64 * 1024):
+            buf = bytes(chunk)
+            break
+        if not buf:
+            return False
+        with tempfile.NamedTemporaryFile() as tf:
+            tf.write(buf); tf.flush()
+            return sniff_audio_file(tf.name) is not None
+    except Exception as ex:
+        print("audio peek failed:", type(ex).__name__, ex, flush=True)
+        return False
+
+
+async def needs_audio_fix(m):
+    """True only for audio that Telegram would otherwise show as a plain file (no audio attributes).
+    Real audio/voice messages keep being copied by reference; videos, PDFs, photos... are never touched."""
+    d = getattr(m, "document", None)
+    if not d or getattr(m, "voice", False) or getattr(m, "photo", None) or getattr(m, "video", None) \
+            or getattr(m, "video_note", None) or getattr(m, "gif", None) or getattr(m, "sticker", None):
+        return False
+    if any(isinstance(a, DocumentAttributeAudio) for a in (getattr(d, "attributes", None) or [])):
+        return False                                   # already a proper audio track / voice note
+    mime = (getattr(d, "mime_type", "") or "").lower()
+    if mime.startswith(("video/", "image/")):
+        return False
+    filename = (m.file.name or "") if getattr(m, "file", None) else ""
+    ext = os.path.splitext(filename)[1].lower()
+    if mime.startswith("audio/") or ext in AUDIO_EXTS:
+        return True                                    # audio, but without the audio attribute
+    size = (m.file.size or 0) if getattr(m, "file", None) else 0
+    if mime in ("", "application/octet-stream") and ext == "" and 0 < size <= 30 * 1024 * 1024:
+        return await probe_is_audio(m)                 # nameless generic file: peek at its first bytes
+    return False
+
 
 def _audio_duration_seconds(path):
     """Read duration with ffprobe first, then Mutagen as a fallback."""
@@ -583,7 +564,7 @@ def prepare_telegram_voice(path, tmp):
     return final_path, waveform, duration, True
 
 
-def audio_document_attributes(m, file_path=None, voice=False, waveform=None, duration=None):
+def audio_document_attributes(m, file_path=None, voice=False, waveform=None, duration=None, force=False):
     """Build Telegram audio metadata; voice=True creates the compact voice-message bubble."""
     filename = (m.file.name or "") if getattr(m, "file", None) else ""
     title = os.path.splitext(os.path.basename(filename))[0] if filename else None
@@ -598,7 +579,7 @@ def audio_document_attributes(m, file_path=None, voice=False, waveform=None, dur
     attrs = list(getattr(m.document, "attributes", None) or [])
     if any(isinstance(a, DocumentAttributeAudio) for a in attrs):
         return attrs
-    if not is_audio_file(m):
+    if not force and not is_audio_file(m):      # force=True: the file's bytes proved it is audio even if Telegram didn't label it
         return attrs
     return [DocumentAttributeAudio(
         duration=max(0, int(duration or 0)),
@@ -606,6 +587,59 @@ def audio_document_attributes(m, file_path=None, voice=False, waveform=None, dur
         title=title or None,
         performer=None
     )]
+
+# ---- polls: re-created as a real poll (question, options, quiz/multiple choice/anonymous)
+def _ptxt(x): return x if isinstance(x, str) else getattr(x, "text", "")
+
+def _pmk(orig, new):
+    """Poll texts are plain str on old Telethon and TextWithEntities on new ones."""
+    if isinstance(orig, str): return new
+    from telethon.tl.types import TextWithEntities
+    return TextWithEntities(new, list(getattr(orig, "entities", None) or []) if new == orig.text else [])
+
+def _flag(v): return True if v else None
+
+def poll_media(m, r, prefix="", anonymous=False, regular=False):
+    from telethon.tl.types import InputMediaPoll, Poll, PollAnswer
+    mp = m.poll; p = mp.poll
+    qtext = transform(r, _ptxt(p.question))
+    q = ((prefix.strip() + " " + qtext) if prefix.strip() else qtext)[:255]
+    answers = [PollAnswer(_pmk(a.text, transform(r, _ptxt(a.text))[:100]), a.option) for a in p.answers][:10]
+    quiz, correct, sol, sol_ents = bool(p.quiz) and not regular, None, None, None
+    if quiz:
+        res = getattr(mp, "results", None)
+        correct = [x.option for x in (getattr(res, "results", None) or []) if getattr(x, "correct", False)]
+        if correct:
+            sol, sol_ents = getattr(res, "solution", None), getattr(res, "solution_entities", None)
+        else:
+            quiz = False          # the right answer is only visible after voting -> copy it as a normal poll
+    poll = Poll(id=0, question=_pmk(p.question, q), answers=answers, closed=None,
+                public_voters=_flag(p.public_voters and not anonymous), multiple_choice=_flag(p.multiple_choice and not quiz),
+                quiz=_flag(quiz))
+    return InputMediaPoll(poll=poll, correct_answers=correct if quiz else None,
+                          solution=(sol[:200] if quiz and sol else None), solution_entities=(sol_ents if quiz and sol else None))
+
+def poll_text(m, r, prefix=""):
+    p = m.poll.poll
+    lines = [f"📊 {prefix.strip() + ' ' if prefix.strip() else ''}{transform(r, _ptxt(p.question))}"]
+    lines += [f"{i}. {transform(r, _ptxt(a.text))}" for i, a in enumerate(p.answers, 1)]
+    return "\n".join(lines)
+
+async def send_poll(dst, m, r, prefix, kw):
+    pkw = {k: v for k, v in kw.items() if k == "reply_to"}
+    last = None
+    for anon, regular in ((False, False), (True, False), (True, True)):    # as is -> anonymous (channels) -> plain poll
+        try:
+            await user.send_file(dst, poll_media(m, r, prefix, anon, regular), **pkw)
+            return True
+        except FloodWaitError:
+            raise
+        except Exception as ex:
+            last = ex
+            print(f"poll copy failed (anonymous={anon}, plain={regular}): {type(ex).__name__}: {ex}", flush=True)
+    await user.send_message(dst, poll_text(m, r, prefix) + f"\n\n(could not be copied as a real poll: {type(last).__name__})",
+                            parse_mode=None, **pkw)
+    return True
 
 def is_pdf(m):
     d = m.document
@@ -878,49 +912,11 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
     audio_mime = None
     audio_ext = None
     force_audio_upload = False
-    force_video_upload = False
-    video_info = None
 
-    # Explicit video indicators always win. For extensionless/generic documents, inspect
-    # streams with ffprobe; never classify MP4 merely from its shared 'ftyp' signature.
-    if len(ms) == 1 and getattr(ms[0], "document", None) and not getattr(ms[0], "voice", False):
-        source = ms[0]
-        if is_video(source):
-            force_video_upload = True
-        elif is_audio_file(source):
-            force_audio_upload = True
-        else:
-            mime = (getattr(source.document, "mime_type", "") or "").lower()
-            filename = (source.file.name or "") if getattr(source, "file", None) else ""
-            ext = os.path.splitext(filename)[1].lower()
-            if not mime.startswith(("audio/", "video/")) and ext not in (AUDIO_EXTS | VIDEO_EXTS):
-                try:
-                    audio_probe_path = await user.download_media(source, file=tmp + "/")
-                    video_info = probe_media_streams(audio_probe_path) if audio_probe_path else None
-                    if video_info and video_info["video"]:
-                        force_video_upload = True
-                    elif video_info and video_info["audio"]:
-                        detected = sniff_audio_file(audio_probe_path) if audio_probe_path else None
-                        audio_ext, audio_mime = detected or (None, None)
-                        force_audio_upload = True
-                except Exception as probe_error:
-                    print("media content detection failed:", probe_error, flush=True)
-
-    if force_video_upload:
-        if not audio_probe_path:
-            audio_probe_path = await user.download_media(ms[0], file=tmp + "/")
-        if audio_probe_path:
-            video_info = video_info or probe_media_streams(audio_probe_path)
-            if not video_info.get("video"):
-                # If ffprobe is unavailable, keep the media as a document rather than mis-send as audio.
-                send_extra["force_document"] = True
-            else:
-                send_extra.update(
-                    attributes=video_document_attributes(ms[0], audio_probe_path),
-                    supports_streaming=True,
-                    force_document=False
-                )
-            print("[VIDEO DETECTED] re-uploading with video attributes and streaming enabled", flush=True)
+    # Only real audio that Telegram would show as a plain file is re-uploaded with audio attributes.
+    # Videos, PDFs, photos, zips ... are never touched, and nothing is downloaded just to look at it.
+    if len(ms) == 1 and await needs_audio_fix(ms[0]):
+        force_audio_upload = True
 
     if force_audio_upload:
         # Re-upload audio instead of copying a generic document reference, so Telegram
@@ -931,13 +927,19 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
             detected = sniff_audio_file(audio_probe_path)
             if detected:
                 audio_ext, audio_mime = detected
+            if not audio_ext:
+                mt = (getattr(ms[0].document, "mime_type", "") or "").lower()
+                if mt in AUDIO_MIME_EXT: audio_ext, audio_mime = AUDIO_MIME_EXT[mt], mt
             if audio_ext:
                 root, old_ext = os.path.splitext(audio_probe_path)
                 if old_ext.lower() != audio_ext:
                     renamed = root + audio_ext
                     os.replace(audio_probe_path, renamed)
                     audio_probe_path = renamed
-            voice_path, waveform, voice_duration, can_voice = prepare_telegram_voice(audio_probe_path, tmp)
+            if audio_ext == ".ogg":      # Ogg/Opus recordings are voice notes; music files (mp3, m4a...) stay normal audio tracks
+                voice_path, waveform, voice_duration, can_voice = prepare_telegram_voice(audio_probe_path, tmp)
+            else:
+                voice_path, waveform, voice_duration, can_voice = audio_probe_path, None, None, False
             if can_voice:
                 audio_probe_path = voice_path
                 send_extra.update(
@@ -955,7 +957,7 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
                 )
             else:
                 send_extra.update(
-                    attributes=audio_document_attributes(ms[0], audio_probe_path),
+                    attributes=audio_document_attributes(ms[0], audio_probe_path, force=True),
                     force_document=False,
                 )
                 if audio_mime:
@@ -964,7 +966,7 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
 
     # Normal media still uses Telegram's server-side reference copy (no local upload).
     # Audio is deliberately uploaded with attributes to avoid it becoming a generic file.
-    if not force_audio_upload and not force_video_upload:
+    if not force_audio_upload:
         try:
             await user.send_file(dst, f, caption=cap, **send_extra)
             print(f"[REFERENCE SUCCESS] destination={dst} file={name or 'media'} sent by reference (no upload)", flush=True)
@@ -976,8 +978,6 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
             if await is_protected(ms[0]):
                 first_err = f"source chat has 'Restrict saving content' ON ({first_err})"
             print(f"[REFERENCE FAILED] destination={dst} file={name or 'media'}; re-uploading: {first_err}", flush=True)
-    elif force_video_upload:
-        first_err = "video re-upload required to apply Telegram video/streaming attributes"
     else:
         first_err = "audio re-upload required to apply Telegram audio metadata"
 
@@ -1001,14 +1001,12 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
         up_total = sum(os.path.getsize(x) for x in paths if os.path.exists(x))
         kw2 = dict(send_extra)
         if len(paths) == 1 and getattr(ms[0], "document", None):
-            if is_video(ms[0]) or force_video_upload:
-                if "attributes" not in kw2:
-                    kw2["attributes"] = video_document_attributes(ms[0], paths[0])
-                kw2.update(supports_streaming=True, force_document=False)
+            if is_video(ms[0]):
+                kw2.update(attributes=ms[0].document.attributes, supports_streaming=True, force_document=False)
             elif is_audio_file(ms[0]) or force_audio_upload:
                 # Preserve the voice=True attribute and generated waveform prepared above.
                 if "attributes" not in kw2:
-                    kw2.update(attributes=audio_document_attributes(ms[0], paths[0]), force_document=False)
+                    kw2.update(attributes=audio_document_attributes(ms[0], paths[0], force=force_audio_upload), force_document=False)
             elif getattr(ms[0], "voice", False):
                 kw2.update(attributes=ms[0].document.attributes, force_document=False)
         await user.send_file(dst, paths if len(paths) > 1 else paths[0], caption=cap,
@@ -1023,7 +1021,7 @@ def is_img_candidate(m):
     """A document that MAY be a picture sent as a FILE (download arrow, no preview). Many such files carry a generic
     mime type (application/octet-stream) and no extension, so the real check is done on the file's first bytes."""
     d = m.document
-    if not d or m.photo or m.gif or m.sticker or is_video(m): return False
+    if not d or m.photo or m.gif or m.sticker or m.video: return False
     if (d.size or 0) > 10 * 1024 * 1024: return False            # Telegram photos are limited to 10 MB
     mt = (d.mime_type or "").lower()
     if mt not in ("", "application/octet-stream") and mt not in ("image/jpeg", "image/jpg", "image/png", "image/webp"): return False
@@ -1065,22 +1063,9 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
     kw = {"formatting_entities": ents} if ents else {"parse_mode": None}
     dtopic = ((r or {}).get("dst_topics") or {}).get(str(dst))
     if dtopic and dtopic > 1: kw["reply_to"] = dtopic          # post inside that forum topic
+    if len(msgs) == 1 and getattr(msgs[0], "poll", None):       # a poll: copy it as a poll
+        return await send_poll(dst, msgs[0], r or {"replace": []}, text, kw)
     if not media:
-        # Polls, contacts, locations/live locations, venues, dice, games and invoices
-        # are native Telegram media, not files. Re-send them by forwarding the original
-        # Telegram message so the payload is preserved instead of being discarded.
-        native_types = {"polls", "contact", "location", "venue", "dice", "game", "invoice"}
-        native_msgs = [m for m in msgs if msg_type(m) in native_types]
-        if native_msgs:
-            # Use the actual Message objects: this lets Telethon resolve the source
-            # peer reliably for channels, groups, and private chats.
-            for native_msg in native_msgs:
-                await user.forward_messages(dst, native_msg, from_peer=native_msg.peer_id)
-            # Keep any transformed/prefixed/footer text as a separate message.
-            original = (native_msgs[0].message or "").strip()
-            if text and text.strip() and text.strip() != original:
-                await user.send_message(dst, text, **kw)
-            return True
         if text.strip():
             await user.send_message(dst, text, **kw)
             return True
@@ -1141,12 +1126,7 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
                     pr = Progress(f"{name or '-'}: {(m.file.name if m.file and m.file.name else 'file')}  ->  {nm(dst)}")
                     try:
                         p = f if isinstance(f, str) else await fetch_media(m, tmp, pr, 0, fsz)
-                        if is_video(m):
-                            attrs = video_document_attributes(m, p)
-                        elif is_audio_file(m):
-                            attrs = audio_document_attributes(m, p)
-                        else:
-                            attrs = m.document.attributes
+                        attrs = audio_document_attributes(m, p) if is_audio_file(m) else m.document.attributes
                         await user.send_file(dst, p, caption=cap, thumb=tp, attributes=attrs,
                                              supports_streaming=is_video(m),
                                              force_document=not (is_video(m) or is_audio_file(m) or getattr(m, "voice", False)),
@@ -1185,24 +1165,13 @@ async def deliver(r, msgs, text0, prefix, name="", tries=5):
         text = ((base + "\n\n" + foot) if base.strip() else foot) if foot else base
     else:
         text = ""
+    if len(msgs) == 1 and msgs[0].poll: text = prefix.strip()          # polls have no caption: only the sender name is used
     ents = msgs[0].entities if (text and base == text0) else None    # ending text is appended, so formatting stays valid
     all_ok = True
     for dst in list(r["dst"]):
         ok, why, moved = False, "Telegram flood limit - could not send even after waiting", False
         for _ in range(tries):
             try:
-                # Diagnostic for native Telegram payloads (poll/contact/location).
-                # These lines appear in Render Logs and help identify unsupported
-                # Telethon media wrappers without turning a skipped message into a crash.
-                for _m in msgs:
-                    _media = getattr(_m, "media", None)
-                    _media_name = type(_media).__name__ if _media is not None else "None"
-                    if "poll" in _media_name.lower() or getattr(_m, "poll", None):
-                        print("NATIVE_MEDIA_DEBUG:", "id=", getattr(_m, "id", None),
-                              "message_type=", type(_m).__name__,
-                              "media_type=", _media_name,
-                              "msg_type=", msg_type(_m),
-                              "has_text=", bool(getattr(_m, "message", None)))
                 ok = bool(await send_one(dst, msgs, text, ents, r, name))
                 if not ok: why = ("nothing to send: no text/file left (poll, contact, location etc., or everything was "
                                   "removed by Cleaner / Remove Lines / Transformation)")
@@ -1254,7 +1223,7 @@ async def clone_send(name, r, msgs, st):
             st["skipped"].append((first.id, why, await msg_link(first)))
             await notify_skip(name, msgs, why, title="⚠️ Clone: message skipped")
             return
-        if await deliver(r2, msgs, first.message or "", "", name, tries=6): st["done"] += 1
+        if await deliver(r2, msgs, first.message or "", await sender_prefix(r2, first), name, tries=6): st["done"] += 1
         else: st["failed"].append((first.id, "could not be sent (reason was sent as a notice)", await msg_link(first)))
     except Exception as ex:
         print("clone item error:", ex)
@@ -1309,6 +1278,32 @@ def start_clone(name, start, stop):
     clones[name]["task"] = asyncio.create_task(run_clone(name, start, stop))
     return "Clone started. I'll message you when it finishes."
 
+async def sender_label(m):
+    """Name to show for a message: the channel signature, else the sender's name, else the chat's name."""
+    pa = getattr(m, "post_author", None)
+    if pa: return pa
+    s_ = None
+    try: s_ = await m.get_sender()
+    except Exception: pass
+    if s_ is None:
+        try: s_ = await m.get_chat()
+        except Exception: pass
+    return (getattr(s_, "title", None) or " ".join(filter(None, [getattr(s_, "first_name", ""), getattr(s_, "last_name", "")]))
+            or getattr(s_, "username", None) or "Unknown")
+
+async def sender_prefix(r, first):
+    """'[Name] ' when this redirection should show who wrote the message.
+    r['sender'] True/False = your choice for every chat type; None = old default (private chats only, Settings switch)."""
+    want = r.get("sender")
+    if want is None:
+        if not (r["private"] and first.is_private and first.chat_id not in r["src"] and cfg["sender"]): return ""
+        try: chat = await first.get_chat()
+        except Exception: chat = None
+        nm_ = " ".join(filter(None, [getattr(chat, "first_name", ""), getattr(chat, "last_name", "")])) or "Unknown"
+        return f"[{nm_}] "
+    if not want: return ""
+    return f"[{await sender_label(first)}] "
+
 async def _job(name, msgs, coro):
     try: await coro
     except Exception as ex:
@@ -1331,11 +1326,7 @@ async def process(msgs):
         if why:
             if why != "silent" and cfg.get("notify_filtered", True): jobs.append(_job(name, msgs, notify_skip(name, msgs, why)))
             continue
-        prefix = ""
-        if r["private"] and first.is_private and cid not in r["src"] and cfg["sender"]:
-            chat = await first.get_chat()
-            sname = " ".join(filter(None, [getattr(chat, "first_name", ""), getattr(chat, "last_name", "")])) or "Unknown"
-            prefix = f"[{sname}] "
+        prefix = await sender_prefix(r, first)
         jobs.append(_job(name, msgs, deliver(r, msgs, text0, prefix, name)))
     if jobs: await asyncio.gather(*jobs)
 
@@ -1361,6 +1352,7 @@ GUIDE = ("Quick start\n\n"
          "6) Remove Lines: delete whole lines containing words.  Select Users: allow/block by ID, admins or bots.\n"
          "7) Watermark: text or logo on photos/images.  Clone: copy old messages from sources to destination.\n"
          "8) Ending Text: a footer added to every message/caption.  Thumbnail: custom cover for videos and PDFs.\n"
+         "   Polls are copied as polls (Filters -> Polls ON ignores them). Setup menu -> Sender name adds [Name] before messages.\n"
          "9) Settings: turn forwarding ON/OFF, include your own messages, add sender names.")
 
 def main_menu():
@@ -1678,14 +1670,17 @@ async def route_menu(e, feat, name):
             rows.append([B("🗑 Remove", f"a:thumb:{name}:clear")])
         rows.append([back])
     elif feat == "setup":
+        sv = r.get("sender"); stxt = "Default" if sv is None else ("ON" if sv else "OFF")
         text = (f"Setup Menu: {name}\n{describe(r)}\nStatus: {'ON' if r['enabled'] else 'OFF'}\n\n"
                 "Redirection: change sources/destinations.\nFilters: ignore messages by type.\n"
-                "Cleaner: remove content from messages instead of ignoring them.")
+                "Cleaner: remove content from messages instead of ignoring them.\n"
+                "Sender name: puts [Name] before each message (Default = private chats only).")
         rows = [[B("Redirection »", f"g:edit:{name}"), B("Filters »", f"r:filters:{name}"), B("Cleaner »", f"r:clean:{name}")],
                 [B("Transformation »", f"r:replace:{name}"), B("Remove Lines »", f"r:rmlines:{name}")],
                 [B("Whitelist »", f"r:white:{name}"), B("Blacklist »", f"r:black:{name}")],
                 [B("Select Users »", f"r:users:{name}"), B("Watermark »", f"r:wm:{name}")],
                 [B("Ending Text »", f"r:footer:{name}"), B("Thumbnail »", f"r:thumb:{name}")],
+                [B(f"👤 Sender name: {stxt}", f"a:setup:{name}:sender")],
                 [B("Delay »", f"r:delay:{name}"), B("Scheduler »", f"r:sched:{name}"), B("Clone »", f"r:clone:{name}")],
                 [B("⏸ Disable" if r["enabled"] else "▶ Enable", f"a:setup:{name}:toggle"),
                  B("✏️ Rename", f"a:setup:{name}:rename"), B("🗑 Delete", f"a:setup:{name}:remove")],
@@ -1722,6 +1717,9 @@ async def action(e, feat, name, act):
         if act == "status":
             st = clones.get(name)
             return await e.answer(f"Running: {st['done']} copied so far" if st else "No clone running", alert=True)
+    if feat == "setup" and r and act == "sender":          # Default -> ON -> OFF -> Default
+        cur_ = r.get("sender"); r["sender"] = True if cur_ is None else (False if cur_ else None)
+        await save(); return await route_menu(e, "setup", name)
     if r and act == "toggle":
         r["enabled"] = not r["enabled"]; await save(); return await route_menu(e, feat, name)
     if r and act == "remove":
@@ -1756,7 +1754,8 @@ def config_text():
         out.append(f"\n{n} [{'ON' if r['enabled'] else 'OFF'}]\n{describe(r)}\n"
                    f"whitelist {len(r['white'])} | blacklist {len(r['black'])} | replace {len(r['replace'])}\n"
                    f"delay {r['delay']}s | ignored: {', '.join(r['skip']) or '-'} | schedule: {r['sched'] or 'always'}\n"
-                   f"remove-lines {len(r['rmlines'])} | users {'on' if r['users'] else 'off'} | watermark {'on' if r['wm'] else 'off'}")
+                   f"remove-lines {len(r['rmlines'])} | users {'on' if r['users'] else 'off'} | watermark {'on' if r['wm'] else 'off'}\n"
+                   f"sender name: {'default' if r.get('sender') is None else ('on' if r['sender'] else 'off')}")
     return "\n".join(out)
 
 async def send_chats(flt):
