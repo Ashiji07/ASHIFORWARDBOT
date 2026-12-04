@@ -12,7 +12,7 @@ from cryptography.fernet import Fernet
 from telethon.errors import (FloodWaitError, MessageNotModifiedError, PhoneCodeExpiredError,
                              PhoneCodeInvalidError, PhoneNumberInvalidError, SessionPasswordNeededError)
 from telethon.sessions import StringSession
-from telethon.tl.types import DocumentAttributeAudio
+from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
@@ -350,7 +350,26 @@ def apply_wm(path, wm, logo_bytes):
     return out
 
 # ---- sending
-def is_video(m): return bool(m.video) and not m.gif
+VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".avi", ".mkv", ".webm", ".mpeg", ".mpg", ".3gp", ".ts"}
+
+def is_video(m):
+    """Recognize native Telegram videos and video files sent as generic documents."""
+    if getattr(m, "gif", False) or getattr(m, "sticker", False):
+        return False
+    if getattr(m, "video", None) or getattr(m, "video_note", None):
+        return True
+    d = getattr(m, "document", None)
+    if not d:
+        return False
+    mime = (getattr(d, "mime_type", "") or "").lower()
+    if mime.startswith("video/"):
+        return True
+    attrs = getattr(d, "attributes", None) or []
+    if any(isinstance(a, DocumentAttributeVideo) for a in attrs):
+        return True
+    filename = (getattr(getattr(m, "file", None), "name", "") or "").lower()
+    ext = os.path.splitext(filename)[1]
+    return ext in VIDEO_EXTS or filename.startswith(("video_", "video-"))
 
 AUDIO_EXTS = {".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".flac", ".wav", ".wma", ".amr", ".aiff", ".aif"}
 AUDIO_MIME_EXT = {"audio/mpeg": ".mp3", "audio/mp3": ".mp3", "audio/mp4": ".m4a", "audio/x-m4a": ".m4a", "audio/m4a": ".m4a",
@@ -995,7 +1014,7 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
 
     # Normal media still uses Telegram's server-side reference copy (no local upload).
     # Audio is deliberately uploaded with attributes to avoid it becoming a generic file.
-    if not force_audio_upload:
+    if not force_audio_upload and not force_video_upload:
         try:
             await user.send_file(dst, f, caption=cap, **send_extra)
             print(f"[REFERENCE SUCCESS] destination={dst} file={name or 'media'} sent by reference (no upload)", flush=True)
@@ -1007,8 +1026,10 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
             if await is_protected(ms[0]):
                 first_err = f"source chat has 'Restrict saving content' ON ({first_err})"
             print(f"[REFERENCE FAILED] destination={dst} file={name or 'media'}; re-uploading: {first_err}", flush=True)
-    else:
+    elif force_audio_upload:
         first_err = "audio re-upload required to apply Telegram audio metadata"
+    else:
+        first_err = "video re-upload required to apply Telegram video metadata"
 
     big = [m for m in ms if too_big(m)]
     if big:
@@ -1031,7 +1052,10 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
         kw2 = dict(send_extra)
         if len(paths) == 1 and getattr(ms[0], "document", None):
             if is_video(ms[0]):
-                kw2.update(attributes=ms[0].document.attributes, supports_streaming=True, force_document=False)
+                video_attrs = list(getattr(ms[0].document, "attributes", None) or [])
+                if not any(isinstance(a, DocumentAttributeVideo) for a in video_attrs):
+                    video_attrs.append(DocumentAttributeVideo(duration=0, w=0, h=0, supports_streaming=True))
+                kw2.update(attributes=video_attrs, supports_streaming=True, force_document=False)
             elif is_audio_file(ms[0]) or force_audio_upload:
                 # Preserve the voice=True attribute and generated waveform prepared above.
                 if "attributes" not in kw2:
