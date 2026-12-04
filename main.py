@@ -960,6 +960,10 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
     audio_mime = None
     audio_ext = None
     force_audio_upload = False
+    # Generic Telegram documents such as "video_918" may have no extension or
+    # video MIME type. is_video() also checks the filename and Telegram attributes.
+    # Re-upload them with DocumentAttributeVideo so Telegram displays a player.
+    force_video_upload = len(ms) == 1 and is_video(ms[0])
 
     # Only real audio that Telegram would show as a plain file is re-uploaded with audio attributes.
     # Videos, PDFs, photos, zips ... are never touched, and nothing is downloaded just to look at it.
@@ -2374,3 +2378,4 @@ async def main():
 
 if __name__ == "__main__":
     LOOP.run_until_complete(main())
+
