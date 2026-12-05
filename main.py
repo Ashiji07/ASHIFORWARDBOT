@@ -12,7 +12,8 @@ from cryptography.fernet import Fernet
 from telethon.errors import (FloodWaitError, MessageNotModifiedError, PhoneCodeExpiredError,
                              PhoneCodeInvalidError, PhoneNumberInvalidError, SessionPasswordNeededError)
 from telethon.sessions import StringSession
-from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
+from telethon.tl.types import (DocumentAttributeAudio, DocumentAttributeVideo,
+                               InputDocument, InputMediaDocument)
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
@@ -369,6 +370,18 @@ def is_video(m):
         return True
     filename = (getattr(getattr(m, "file", None), "name", "") or "").lower()
     return os.path.splitext(filename)[1] in VIDEO_EXTS or filename.startswith(("video_", "video-"))
+
+
+def document_reference_media(message):
+    """Build InputMediaDocument so Telegram copies the file server-side without re-uploading."""
+    doc = getattr(message, "document", None)
+    if not doc:
+        return message.media
+    return InputMediaDocument(
+        id=InputDocument(id=doc.id, access_hash=doc.access_hash,
+                         file_reference=doc.file_reference),
+        ttl_seconds=None
+    )
 
 
 def probe_video(path):
@@ -1018,7 +1031,13 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
     # Telegram sometimes labels a video as a generic document (e.g. "video_918",
     # application/octet-stream). Download and inspect it, then send it with real
     # Telegram video attributes instead of forwarding it as a file attachment.
-    if len(ms) == 1 and getattr(ms[0], "document", None) and is_video(ms[0]):
+    source_doc = getattr(ms[0], "document", None) if len(ms) == 1 else None
+    source_attrs = getattr(source_doc, "attributes", None) or []
+    has_native_video_attribute = any(isinstance(a, DocumentAttributeVideo) for a in source_attrs)
+    if (len(ms) == 1 and source_doc and is_video(ms[0])
+            and not getattr(ms[0], "video", None)
+            and not getattr(ms[0], "video_note", None)
+            and not has_native_video_attribute):
         force_video_upload = True
         downloaded = await user.download_media(ms[0], file=tmp + "/")
         if not downloaded:
@@ -1234,7 +1253,7 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
                         continue
                 except Exception as ex:
                     print("image-as-photo conversion failed, keeping file:", ex)
-            files.append(m.media)
+            files.append(document_reference_media(m) if m.document else m.media)
         fb_files = [media[i].media if i in conv else files[i] for i in range(len(files))]    # originals, in case a photo is refused
 
         async def go(f, ms_, cap_, extra_, fb):
