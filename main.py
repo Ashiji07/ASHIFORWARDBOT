@@ -1260,20 +1260,22 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
     if len(msgs) == 1 and getattr(msgs[0], "poll", None):       # a poll: copy it as a poll
         return await send_poll(dst, msgs[0], r or {"replace": []}, text, kw, name)
 
-    # Re-send stickers as server-side document references, NOT as forwards.
-    # InputMediaDocument points at the original Telegram document and preserves
-    # its DocumentAttributeSticker / video-sticker attributes. This lets the
-    # destination Telegram client render WEBM video stickers as stickers while
-    # still allowing our normal text transformations and caption handling.
-    # Stickers cannot carry captions, so accompanying text is sent separately.
+    # Stickers must be sent as native Telegram media, not as InputMediaDocument
+    # references. Sending them through send_plain can make Telegram display them
+    # as downloadable .webp/.webm files. Stickers cannot carry captions, so keep
+    # any accompanying text as a separate message.
     if len(media) == 1 and getattr(media[0], "sticker", None):
         sticker = media[0]
-        await user.send_file(
-            dst,
-            document_reference_media(sticker),
-            force_document=False,
-            **kw
-        )
+        # Forward the original Telegram message instead of re-uploading its
+        # WEBM document. This preserves Telegram's native sticker identity and
+        # prevents the DocumentAttributeVideo from turning it into a video.
+        try:
+            await user.forward_messages(dst, sticker.id, from_peer=sticker.chat_id,
+                                        drop_author=True, **({"top_msg_id": dtopic} if dtopic and dtopic > 1 else {}))
+        except Exception:
+            # Fallback for clients/servers that reject copying the original
+            # message: retain all original document attributes on the file.
+            await user.send_file(dst, document_reference_media(sticker), force_document=True, **kw)
         if text.strip():
             await user.send_message(dst, text, **kw)
         return True
