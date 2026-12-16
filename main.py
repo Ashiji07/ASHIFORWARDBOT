@@ -13,7 +13,8 @@ from telethon.errors import (FloodWaitError, MessageNotModifiedError, PhoneCodeE
                              PhoneCodeInvalidError, PhoneNumberInvalidError, SessionPasswordNeededError)
 from telethon.sessions import StringSession
 from telethon.tl.types import (DocumentAttributeAudio, DocumentAttributeVideo,
-                               InputDocument, InputMediaDocument)
+                               DocumentAttributeSticker, DocumentAttributeFilename,
+                               InputStickerSetEmpty, InputDocument, InputMediaDocument)
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
@@ -287,71 +288,59 @@ async def sender_ok(r, m):
     u = r.get("users")
     if not u: return True
 
-    # Telethon normally exposes an integer sender_id. Also inspect from_id and
-    # the resolved sender because channel/group message variants can differ.
     sid = getattr(m, "sender_id", None)
     sender_ids = set()
     if sid is not None:
         try: sender_ids.add(int(sid))
         except (TypeError, ValueError): pass
-    peer = getattr(m, "from_id", None)
-    for attr in ("user_id", "channel_id", "chat_id"):
-        value = getattr(peer, attr, None) if peer else None
-        if value is not None:
-            try: sender_ids.add(int(value))
-            except (TypeError, ValueError): pass
     sender_obj = None
     try:
         sender_obj = await m.get_sender()
-        value = getattr(sender_obj, "id", None)
-        if value is not None: sender_ids.add(int(value))
-    except Exception:
-        pass
+        sender_id = getattr(sender_obj, "id", None)
+        if sender_id is not None: sender_ids.add(int(sender_id))
+    except Exception as ex:
+        print(f"[USER FILTER] sender lookup failed for message {m.id}: {ex}", flush=True)
 
-    blocked_ids = set()
+    configured_ids = set()
     for value in (u.get("ids") or []):
-        try: blocked_ids.add(int(value))
+        try: configured_ids.add(int(str(value).strip()))
         except (TypeError, ValueError): pass
-    id_match = bool(sender_ids & blocked_ids)
-
-    # Anonymous/channel admins may have no personal sender ID. Telegram can
-    # expose their visible signature through Message.post_author (e.g. Ayush).
+    id_match = bool(sender_ids & configured_ids)
     post_author = (getattr(m, "post_author", None) or "").strip()
-    authors = [str(x).strip().casefold() for x in (u.get("authors") or []) if str(x).strip()]
+    authors = {str(x).strip().casefold() for x in (u.get("authors") or []) if str(x).strip()}
     author_match = bool(post_author and post_author.casefold() in authors)
 
-    is_bot = is_admin = False
-    if sid is None or sid == getattr(m, "chat_id", None):
-        is_admin = True
-    else:
-        if u.get("kind") == "bots":
-            is_bot = bool(getattr(sender_obj, "bot", False)) if sender_obj else False
-        if u.get("kind") == "admins" and (m.is_group or m.is_channel):
-            cache_id = sid if sid is not None else next(iter(sender_ids), None)
-            hit = perm_cache.get((m.chat_id, cache_id)) if cache_id is not None else None
-            if hit and time.time() - hit[0] < 300:
-                is_admin = hit[1]
-            else:
-                try:
-                    p = await user.get_permissions(m.chat_id, cache_id) if cache_id is not None else None
-                    is_admin = bool(p and p.is_admin)
-                except Exception:
-                    is_admin = False
-                if cache_id is not None: perm_cache[(m.chat_id, cache_id)] = (time.time(), is_admin)
-
     kind = u.get("kind", "all")
-    in_kind = {"all": True, "bots": is_bot, "admins": is_admin}.get(kind, False)
-    id_selected = in_kind and (not blocked_ids or id_match)
-    if authors:
-        has_other_selector = bool(blocked_ids) or kind != "all"
-        selected = (id_selected or author_match) if has_other_selector else author_match
-    elif blocked_ids:
-        # Numeric IDs are an independent selector; don't accidentally let an
-        # admin/bot type check prevent a normal user's ID from matching.
+    is_bot = bool(getattr(sender_obj, "bot", False)) if sender_obj else False
+    is_admin = False
+    if kind == "admins" and sid is not None and (m.is_group or m.is_channel):
+        cache_key = (m.chat_id, int(sid))
+        hit = perm_cache.get(cache_key)
+        if hit and time.time() - hit[0] < 300:
+            is_admin = hit[1]
+        else:
+            try:
+                perms = await user.get_permissions(m.chat_id, int(sid))
+                is_admin = bool(perms and perms.is_admin)
+            except Exception as ex:
+                print(f"[USER FILTER] admin lookup failed for sender {sid}: {ex}", flush=True)
+            perm_cache[cache_key] = (time.time(), is_admin)
+
+    if configured_ids:
         selected = id_match
+    elif authors:
+        selected = author_match
+    elif kind == "bots":
+        selected = is_bot
+    elif kind == "admins":
+        selected = is_admin
     else:
-        selected = id_selected
-    return selected if u.get("mode", "white") == "white" else not selected
+        selected = False
+
+    mode = u.get("mode", "black")
+    allowed = (not selected) if mode == "black" else selected
+    print(f"[USER FILTER] chat={m.chat_id} msg={m.id} sender_id={sid} resolved_ids={sorted(sender_ids)} configured_ids={sorted(configured_ids)} mode={mode} matched={selected} allowed={allowed}", flush=True)
+    return allowed
 
 # ---- Watermark (needs Pillow)
 async def get_logo(mid):
@@ -1260,22 +1249,26 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
     if len(msgs) == 1 and getattr(msgs[0], "poll", None):       # a poll: copy it as a poll
         return await send_poll(dst, msgs[0], r or {"replace": []}, text, kw, name)
 
-    # Stickers must be sent as native Telegram media, not as InputMediaDocument
-    # references. Sending them through send_plain can make Telegram display them
-    # as downloadable .webp/.webm files. Stickers cannot carry captions, so keep
-    # any accompanying text as a separate message.
+    # Re-upload WEBM stickers as Telegram sticker documents. A plain WEBM upload
+    # is classified as a video; the DocumentAttributeSticker is essential.
+    # Do not use forward_messages or InputMediaDocument here: some source chats
+    # disallow forwarding, and a bare document reference has produced video UI.
     if len(media) == 1 and getattr(media[0], "sticker", None):
         sticker = media[0]
-        # Forward the original Telegram message instead of re-uploading its
-        # WEBM document. This preserves Telegram's native sticker identity and
-        # prevents the DocumentAttributeVideo from turning it into a video.
-        try:
-            await user.forward_messages(dst, sticker.id, from_peer=sticker.chat_id,
-                                        drop_author=True, **({"top_msg_id": dtopic} if dtopic and dtopic > 1 else {}))
-        except Exception:
-            # Fallback for clients/servers that reject copying the original
-            # message: retain all original document attributes on the file.
-            await user.send_file(dst, document_reference_media(sticker), force_document=True, **kw)
+        doc = sticker.document
+        attrs = list(getattr(doc, "attributes", None) or [])
+        if not any(isinstance(a, DocumentAttributeSticker) for a in attrs):
+            attrs.append(DocumentAttributeSticker(alt="", stickerset=InputStickerSetEmpty()))
+        # Ensure Telegram receives the correct WEBM filename and sticker MIME.
+        attrs = [a for a in attrs if not isinstance(a, DocumentAttributeFilename)]
+        attrs.append(DocumentAttributeFilename(file_name=f"sticker_{sticker.id}.webm"))
+        with tempfile.TemporaryDirectory() as sticker_tmp:
+            sticker_path = os.path.join(sticker_tmp, f"sticker_{sticker.id}.webm")
+            await user.download_media(sticker, file=sticker_path)
+            await user.send_file(
+                dst, sticker_path, force_document=True, mime_type="video/webm",
+                attributes=attrs, **kw
+            )
         if text.strip():
             await user.send_message(dst, text, **kw)
         return True
@@ -1617,7 +1610,7 @@ PROMPTS = {
     ("delay", "set"): "Send the delay in seconds (e.g. 30).",
     ("sched", "set"): f"Send the active window, e.g.  09:00 - 21:00   (timezone {TZ_NAME}).",
     ("rmlines", "add"): 'Send rules, one per line. A LINE of the message is deleted if it contains ALL the comma-separated words of a rule.\n\nDrop lines containing "advertisement":\nadvertisement\n\nDrop lines containing both "join" and "channel":\njoin, channel\n\nRegex rule (start with re:):\nre:https?://\\S+\n\nSend ONLY the rule lines - no notes or arrows after them.',
-    ("users", "set"): "Send one rule per line. WHITELIST or BLACKLIST controls the rule (default WHITELIST). ADMINS / BOTS selects those account types; numeric IDs select users. To filter anonymous-admin signatures, add AUTHORS and then type each visible tag on its own line.\n\nExample — block the anonymous admin tag Ayush:\nBLACKLIST\nAUTHORS\nAyush\n\nExample — block all admins:\nADMINS\nBLACKLIST",
+    ("users", "set"): "Send one rule per line. BLACKLIST is the default (block listed users); use WHITELIST explicitly to allow only listed users. ADMINS / BOTS selects those account types; numeric IDs select users. To filter anonymous-admin signatures, add AUTHORS and then type each visible tag on its own line.\n\nExample — block the anonymous admin tag Ayush:\nBLACKLIST\nAUTHORS\nAyush\n\nExample — block all admins:\nADMINS\nBLACKLIST",
     ("wm", "text"): "Send the watermark text.",
     ("footer", "set"): "Send the ending text. It is added at the end of every message and file caption.\n\nExample:\n• Sent via @YourChannel\n\n(You can change it any time.)",
     ("thumb", "img"): "Send the thumbnail image (any picture; it is resized automatically). Photo or file both work.",
@@ -1867,7 +1860,7 @@ async def route_menu(e, feat, name):
         rows = [[B("Set", f"a:sched:{name}:set"), B("Remove", f"a:sched:{name}:clear")], [back]]
     elif feat == "users":
         u = r.get("users")
-        desc = f"{u['mode'].upper()} | {u['kind'].upper()} | ids: {', '.join(map(str, u['ids'])) or '-'}" if u else "off (everyone allowed)"
+        desc = (f"{u.get('mode', 'black').upper()} | {u.get('kind', 'all').upper()} | ids: {', '.join(map(str, u.get('ids') or [])) or '-'} | tags: {', '.join(u.get('authors') or []) or '-'}") if u else "off (everyone allowed)"
         text = f"Select users for {name}: {desc}"
         rows = [[B("Set", f"a:users:{name}:set"), B("Remove", f"a:users:{name}:clear")], [back]]
     elif feat == "wm":
@@ -2188,7 +2181,7 @@ async def _on_msg(e):
                 if not re.fullmatch(r"\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2}", t): raise ValueError("Use e.g. 09:00 - 21:00")
                 r["sched"] = t
             elif feat == "users":
-                mode, kind, ids, authors = "white", "all", [], []
+                mode, kind, ids, authors = "black", "all", [], []
                 reading_authors = False
                 for ln in t.splitlines():
                     raw = ln.strip()
@@ -2210,6 +2203,8 @@ async def _on_msg(e):
                 if not ids and not authors and kind == "all":
                     raise ValueError("Give user IDs, ADMINS / BOTS, or AUTHORS followed by a visible admin tag.")
                 r["users"] = {"mode": mode, "kind": kind, "ids": ids, "authors": authors}
+                reply = (f"Saved sender filter: {mode.upper()} | IDs: {', '.join(map(str, ids)) or '-'} | "
+                         f"Anonymous tags: {', '.join(authors) or '-'}")
             elif feat == "wm":
                 if act != "text": raise ValueError("Please send an image (best as a file, to keep transparency).")
                 old = r.get("wm") or {}
