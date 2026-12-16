@@ -286,39 +286,72 @@ def remove_lines(r, text):
 async def sender_ok(r, m):
     u = r.get("users")
     if not u: return True
-    sid = m.sender_id
-    # Anonymous/channel admins may have no sender_id; Telegram can expose their
-    # visible signature through Message.post_author (e.g. "Ayush").
+
+    # Telethon normally exposes an integer sender_id. Also inspect from_id and
+    # the resolved sender because channel/group message variants can differ.
+    sid = getattr(m, "sender_id", None)
+    sender_ids = set()
+    if sid is not None:
+        try: sender_ids.add(int(sid))
+        except (TypeError, ValueError): pass
+    peer = getattr(m, "from_id", None)
+    for attr in ("user_id", "channel_id", "chat_id"):
+        value = getattr(peer, attr, None) if peer else None
+        if value is not None:
+            try: sender_ids.add(int(value))
+            except (TypeError, ValueError): pass
+    sender_obj = None
+    try:
+        sender_obj = await m.get_sender()
+        value = getattr(sender_obj, "id", None)
+        if value is not None: sender_ids.add(int(value))
+    except Exception:
+        pass
+
+    blocked_ids = set()
+    for value in (u.get("ids") or []):
+        try: blocked_ids.add(int(value))
+        except (TypeError, ValueError): pass
+    id_match = bool(sender_ids & blocked_ids)
+
+    # Anonymous/channel admins may have no personal sender ID. Telegram can
+    # expose their visible signature through Message.post_author (e.g. Ayush).
     post_author = (getattr(m, "post_author", None) or "").strip()
     authors = [str(x).strip().casefold() for x in (u.get("authors") or []) if str(x).strip()]
     author_match = bool(post_author and post_author.casefold() in authors)
+
     is_bot = is_admin = False
-    if sid is None or sid == m.chat_id:
-        is_admin = True                      # channel post / anonymous admin
+    if sid is None or sid == getattr(m, "chat_id", None):
+        is_admin = True
     else:
-        if u["kind"] == "bots":
-            try: is_bot = bool(getattr(await m.get_sender(), "bot", False))
-            except Exception: pass
-        if u["kind"] == "admins" and (m.is_group or m.is_channel):
-            hit = perm_cache.get((m.chat_id, sid))
+        if u.get("kind") == "bots":
+            is_bot = bool(getattr(sender_obj, "bot", False)) if sender_obj else False
+        if u.get("kind") == "admins" and (m.is_group or m.is_channel):
+            cache_id = sid if sid is not None else next(iter(sender_ids), None)
+            hit = perm_cache.get((m.chat_id, cache_id)) if cache_id is not None else None
             if hit and time.time() - hit[0] < 300:
                 is_admin = hit[1]
             else:
                 try:
-                    p = await user.get_permissions(m.chat_id, sid)
+                    p = await user.get_permissions(m.chat_id, cache_id) if cache_id is not None else None
                     is_admin = bool(p and p.is_admin)
                 except Exception:
                     is_admin = False
-                perm_cache[(m.chat_id, sid)] = (time.time(), is_admin)
-    in_kind = {"all": True, "bots": is_bot, "admins": is_admin}[u["kind"]]
-    selected = in_kind and (not u["ids"] or sid in u["ids"])
-    # When author signatures are configured, match them as an additional
-    # selectable identity. If no ID/admin/bot selector was specified, the
-    # signature list becomes the selector rather than matching everyone.
+                if cache_id is not None: perm_cache[(m.chat_id, cache_id)] = (time.time(), is_admin)
+
+    kind = u.get("kind", "all")
+    in_kind = {"all": True, "bots": is_bot, "admins": is_admin}.get(kind, False)
+    id_selected = in_kind and (not blocked_ids or id_match)
     if authors:
-        has_other_selector = bool(u.get("ids")) or u.get("kind") != "all"
-        selected = (selected or author_match) if has_other_selector else author_match
-    return selected if u["mode"] == "white" else not selected
+        has_other_selector = bool(blocked_ids) or kind != "all"
+        selected = (id_selected or author_match) if has_other_selector else author_match
+    elif blocked_ids:
+        # Numeric IDs are an independent selector; don't accidentally let an
+        # admin/bot type check prevent a normal user's ID from matching.
+        selected = id_match
+    else:
+        selected = id_selected
+    return selected if u.get("mode", "white") == "white" else not selected
 
 # ---- Watermark (needs Pillow)
 async def get_logo(mid):
@@ -1227,18 +1260,20 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
     if len(msgs) == 1 and getattr(msgs[0], "poll", None):       # a poll: copy it as a poll
         return await send_poll(dst, msgs[0], r or {"replace": []}, text, kw, name)
 
-    # Stickers must be sent as native Telegram media, not as InputMediaDocument
-    # references. Sending them through send_plain can make Telegram display them
-    # as downloadable .webp/.webm files. Stickers cannot carry captions, so keep
-    # any accompanying text as a separate message.
+    # Re-send stickers as server-side document references, NOT as forwards.
+    # InputMediaDocument points at the original Telegram document and preserves
+    # its DocumentAttributeSticker / video-sticker attributes. This lets the
+    # destination Telegram client render WEBM video stickers as stickers while
+    # still allowing our normal text transformations and caption handling.
+    # Stickers cannot carry captions, so accompanying text is sent separately.
     if len(media) == 1 and getattr(media[0], "sticker", None):
         sticker = media[0]
-        # WEBM/video stickers carry video attributes internally. Force the
-        # Telegram document path and explicitly preserve sticker attributes so
-        # Telethon does not reclassify the WEBM sticker as an ordinary video.
-        await user.send_file(dst, sticker.media, force_document=True,
-                             attributes=list(sticker.document.attributes),
-                             mime_type=sticker.document.mime_type, **kw)
+        await user.send_file(
+            dst,
+            document_reference_media(sticker),
+            force_document=False,
+            **kw
+        )
         if text.strip():
             await user.send_message(dst, text, **kw)
         return True
