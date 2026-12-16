@@ -1215,6 +1215,18 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
     if dtopic and dtopic > 1: kw["reply_to"] = dtopic          # post inside that forum topic
     if len(msgs) == 1 and getattr(msgs[0], "poll", None):       # a poll: copy it as a poll
         return await send_poll(dst, msgs[0], r or {"replace": []}, text, kw, name)
+
+    # Stickers must be sent as native Telegram media, not as InputMediaDocument
+    # references. Sending them through send_plain can make Telegram display them
+    # as downloadable .webp/.webm files. Stickers cannot carry captions, so keep
+    # any accompanying text as a separate message.
+    if len(media) == 1 and getattr(media[0], "sticker", None):
+        sticker = media[0]
+        await user.send_file(dst, sticker.media, force_document=False, **kw)
+        if text.strip():
+            await user.send_message(dst, text, **kw)
+        return True
+
     if not media:
         if text.strip():
             await user.send_message(dst, text, **kw)
