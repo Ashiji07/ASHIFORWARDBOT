@@ -118,6 +118,8 @@ async def load_cfg():
             cfg.update(data)
             cfg["routes"] = {k: {**json.loads(json.dumps(ROUTE_DEFAULT)), **v} for k, v in cfg["routes"].items()}
             c.cfg_msg_id, c.cfg_is_file = m.id, is_file
+            print(f"[CONFIG] restored from Saved Messages msg={m.id}; routes={len(cfg.get('routes', {}))}; "
+                  f"sender_filters={sum(1 for rr in cfg.get('routes', {}).values() if rr.get('users'))}", flush=True)
             return
         except Exception as ex:
             print("config load error (trying an older copy):", ex)
@@ -136,9 +138,18 @@ async def save():
                 try:
                     if c.cfg_msg_id and not getattr(c, "cfg_is_file", False):
                         await c.client.edit_message("me", c.cfg_msg_id, MARK + body)
+                        saved_id = c.cfg_msg_id
                     else:
                         new = await c.client.send_message("me", MARK + body)
                         await _drop_cfg_msg(c, new.id); c.cfg_msg_id, c.cfg_is_file = new.id, False
+                        saved_id = new.id
+                    # Read-after-write verification prevents silently claiming a save
+                    # when Telegram did not retain the latest filter configuration.
+                    check = await c.client.get_messages("me", ids=saved_id)
+                    if not check or not (check.message or "").startswith(MARK):
+                        raise RuntimeError("Saved Messages verification failed")
+                    if json.loads(check.message[len(MARK):]) != c.cfg:
+                        raise RuntimeError("Saved Messages contains an older configuration")
                     return
                 except MessageNotModifiedError:
                     return
@@ -152,8 +163,10 @@ async def save():
 
 # ---------------------------------------------------------------- forwarding logic
 def msg_type(m):
-    if m.gif: return "animation"
+    # Sticker identity has priority over WEBM/video attributes. Telegram video
+    # stickers contain both DocumentAttributeSticker and DocumentAttributeVideo.
     if m.sticker: return "sticker"
+    if m.gif: return "animation"
     if m.voice: return "voice"
     if m.audio: return "audio"
     if m.video or m.video_note: return "video"
@@ -1265,9 +1278,12 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
         with tempfile.TemporaryDirectory() as sticker_tmp:
             sticker_path = os.path.join(sticker_tmp, f"sticker_{sticker.id}.webm")
             await user.download_media(sticker, file=sticker_path)
+            # Do not force a generic document. Telegram decides sticker rendering
+            # from DocumentAttributeSticker; keep video attributes too for WEBM
+            # animated/video stickers so they animate inside the sticker bubble.
             await user.send_file(
-                dst, sticker_path, force_document=True, mime_type="video/webm",
-                attributes=attrs, **kw
+                dst, sticker_path, force_document=False, mime_type="video/webm",
+                attributes=attrs, supports_streaming=False, **kw
             )
         if text.strip():
             await user.send_message(dst, text, **kw)
