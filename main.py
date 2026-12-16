@@ -163,12 +163,22 @@ async def save():
 
 # ---------------------------------------------------------------- forwarding logic
 def is_sticker_message(m):
-    """Recognize stickers even when Telethon's convenience .sticker property is absent."""
+    """Recognize static, animated and WEBM video stickers from all Telegram markers."""
     if getattr(m, "sticker", None):
         return True
     doc = getattr(m, "document", None)
     attrs = getattr(doc, "attributes", None) or []
-    return bool(doc and any(isinstance(a, DocumentAttributeSticker) for a in attrs))
+    for a in attrs:
+        # Class-name/constructor fallback handles TL layer/version differences.
+        cls = type(a).__name__.lower()
+        constructor = getattr(a, "CONSTRUCTOR_ID", None)
+        if isinstance(a, DocumentAttributeSticker) or "documentattributesticker" in cls or constructor == 0x6319d612:
+            return True
+    # Some Telethon versions expose the sticker flag on the media/document wrapper.
+    for obj in (getattr(m, "media", None), doc):
+        if obj is not None and (getattr(obj, "sticker", False) or getattr(obj, "is_sticker", False)):
+            return True
+    return False
 
 def msg_type(m):
     # Sticker attribute must win over WEBM/video detection.
@@ -1088,6 +1098,22 @@ async def send_plain(dst, f, ms, cap, tmp, extra, name=""):
     audio_ext = None
     force_audio_upload = False
     force_video_upload = False
+
+    # A WEBM video sticker also contains a video attribute. Sticker identity has
+    # absolute priority: do not probe, convert, or send it through MP4 handling.
+    if len(ms) == 1 and is_sticker_message(ms[0]):
+        sticker = ms[0]
+        attrs = list(getattr(getattr(sticker, "document", None), "attributes", None) or [])
+        if not any(isinstance(a, DocumentAttributeSticker) or "documentattributesticker" in type(a).__name__.lower() for a in attrs):
+            attrs.append(DocumentAttributeSticker(alt="", stickerset=InputStickerSetEmpty()))
+        sticker_path = await user.download_media(sticker, file=os.path.join(tmp, f"sticker_{sticker.id}.webm"))
+        if not sticker_path:
+            raise IOError("Could not download original WEBM sticker")
+        await user.send_file(dst, sticker_path, caption=cap, force_document=False,
+                             mime_type="video/webm", attributes=attrs,
+                             supports_streaming=False, **send_extra)
+        print(f"[STICKER DETECTED] uploaded as WEBM sticker (message={sticker.id})", flush=True)
+        return
 
     # Telegram sometimes labels a video as a generic document (e.g. "video_918",
     # application/octet-stream). Download and inspect it, then send it with real
