@@ -287,6 +287,11 @@ async def sender_ok(r, m):
     u = r.get("users")
     if not u: return True
     sid = m.sender_id
+    # Anonymous/channel admins may have no sender_id; Telegram can expose their
+    # visible signature through Message.post_author (e.g. "Ayush").
+    post_author = (getattr(m, "post_author", None) or "").strip()
+    authors = [str(x).strip().casefold() for x in (u.get("authors") or []) if str(x).strip()]
+    author_match = bool(post_author and post_author.casefold() in authors)
     is_bot = is_admin = False
     if sid is None or sid == m.chat_id:
         is_admin = True                      # channel post / anonymous admin
@@ -307,6 +312,12 @@ async def sender_ok(r, m):
                 perm_cache[(m.chat_id, sid)] = (time.time(), is_admin)
     in_kind = {"all": True, "bots": is_bot, "admins": is_admin}[u["kind"]]
     selected = in_kind and (not u["ids"] or sid in u["ids"])
+    # When author signatures are configured, match them as an additional
+    # selectable identity. If no ID/admin/bot selector was specified, the
+    # signature list becomes the selector rather than matching everyone.
+    if authors:
+        has_other_selector = bool(u.get("ids")) or u.get("kind") != "all"
+        selected = (selected or author_match) if has_other_selector else author_match
     return selected if u["mode"] == "white" else not selected
 
 # ---- Watermark (needs Pillow)
@@ -1222,7 +1233,12 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
     # any accompanying text as a separate message.
     if len(media) == 1 and getattr(media[0], "sticker", None):
         sticker = media[0]
-        await user.send_file(dst, sticker.media, force_document=False, **kw)
+        # WEBM/video stickers carry video attributes internally. Force the
+        # Telegram document path and explicitly preserve sticker attributes so
+        # Telethon does not reclassify the WEBM sticker as an ordinary video.
+        await user.send_file(dst, sticker.media, force_document=True,
+                             attributes=list(sticker.document.attributes),
+                             mime_type=sticker.document.mime_type, **kw)
         if text.strip():
             await user.send_message(dst, text, **kw)
         return True
@@ -1564,7 +1580,7 @@ PROMPTS = {
     ("delay", "set"): "Send the delay in seconds (e.g. 30).",
     ("sched", "set"): f"Send the active window, e.g.  09:00 - 21:00   (timezone {TZ_NAME}).",
     ("rmlines", "add"): 'Send rules, one per line. A LINE of the message is deleted if it contains ALL the comma-separated words of a rule.\n\nDrop lines containing "advertisement":\nadvertisement\n\nDrop lines containing both "join" and "channel":\njoin, channel\n\nRegex rule (start with re:):\nre:https?://\\S+\n\nSend ONLY the rule lines - no notes or arrows after them.',
-    ("users", "set"): "Send the rule, one item per line. Keywords: WHITELIST or BLACKLIST (default WHITELIST), ADMINS or BOTS (default everyone), and/or user IDs.\n\nExamples:\nADMINS\nWHITELIST\n\nBLACKLIST\n125412124, 124124124\n\nADMINS\nBLACKLIST   (block all admins)",
+    ("users", "set"): "Send one rule per line. WHITELIST or BLACKLIST controls the rule (default WHITELIST). ADMINS / BOTS selects those account types; numeric IDs select users. To filter anonymous-admin signatures, add AUTHORS and then type each visible tag on its own line.\n\nExample — block the anonymous admin tag Ayush:\nBLACKLIST\nAUTHORS\nAyush\n\nExample — block all admins:\nADMINS\nBLACKLIST",
     ("wm", "text"): "Send the watermark text.",
     ("footer", "set"): "Send the ending text. It is added at the end of every message and file caption.\n\nExample:\n• Sent via @YourChannel\n\n(You can change it any time.)",
     ("thumb", "img"): "Send the thumbnail image (any picture; it is resized automatically). Photo or file both work.",
@@ -2135,18 +2151,28 @@ async def _on_msg(e):
                 if not re.fullmatch(r"\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2}", t): raise ValueError("Use e.g. 09:00 - 21:00")
                 r["sched"] = t
             elif feat == "users":
-                mode, kind, ids = "white", "all", []
+                mode, kind, ids, authors = "white", "all", [], []
+                reading_authors = False
                 for ln in t.splitlines():
-                    k_ = ln.strip().upper()
-                    if not k_: continue
-                    if k_ in ("ADMINS", "BOTS"): kind = k_.lower()
-                    elif k_ in ("WHITELIST", "BLACKLIST"): mode = "white" if k_ == "WHITELIST" else "black"
+                    raw = ln.strip()
+                    k_ = raw.upper()
+                    if not raw: continue
+                    if k_ == "AUTHORS":
+                        reading_authors = True
+                        continue
+                    if k_ in ("ADMINS", "BOTS"):
+                        kind = k_.lower(); reading_authors = False
+                    elif k_ in ("WHITELIST", "BLACKLIST"):
+                        mode = "white" if k_ == "WHITELIST" else "black"
+                    elif reading_authors:
+                        authors.append(raw)
                     else:
-                        found = re.findall(r"-?\d+", ln)
-                        if not found: raise ValueError(f"Can't understand: {ln.strip()}")
+                        found = re.findall(r"-?\d+", raw)
+                        if not found: raise ValueError(f"Can't understand: {raw}. Put visible admin tags after AUTHORS.")
                         ids += [int(x) for x in found]
-                if kind == "all" and not ids: raise ValueError("Give some user IDs, or ADMINS / BOTS.")
-                r["users"] = {"mode": mode, "kind": kind, "ids": ids}
+                if not ids and not authors and kind == "all":
+                    raise ValueError("Give user IDs, ADMINS / BOTS, or AUTHORS followed by a visible admin tag.")
+                r["users"] = {"mode": mode, "kind": kind, "ids": ids, "authors": authors}
             elif feat == "wm":
                 if act != "text": raise ValueError("Please send an image (best as a file, to keep transparency).")
                 old = r.get("wm") or {}
