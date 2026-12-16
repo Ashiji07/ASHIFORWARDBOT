@@ -162,10 +162,17 @@ async def save():
             except Exception: pass
 
 # ---------------------------------------------------------------- forwarding logic
+def is_sticker_message(m):
+    """Recognize stickers even when Telethon's convenience .sticker property is absent."""
+    if getattr(m, "sticker", None):
+        return True
+    doc = getattr(m, "document", None)
+    attrs = getattr(doc, "attributes", None) or []
+    return bool(doc and any(isinstance(a, DocumentAttributeSticker) for a in attrs))
+
 def msg_type(m):
-    # Sticker identity has priority over WEBM/video attributes. Telegram video
-    # stickers contain both DocumentAttributeSticker and DocumentAttributeVideo.
-    if m.sticker: return "sticker"
+    # Sticker attribute must win over WEBM/video detection.
+    if is_sticker_message(m): return "sticker"
     if m.gif: return "animation"
     if m.voice: return "voice"
     if m.audio: return "audio"
@@ -320,8 +327,11 @@ async def sender_ok(r, m):
         except (TypeError, ValueError): pass
     id_match = bool(sender_ids & configured_ids)
     post_author = (getattr(m, "post_author", None) or "").strip()
+    from_peer = getattr(m, "from_id", None)
     authors = {str(x).strip().casefold() for x in (u.get("authors") or []) if str(x).strip()}
     author_match = bool(post_author and post_author.casefold() in authors)
+    anonymous_sender = sid is None or (getattr(from_peer, "channel_id", None) is not None and not sender_ids)
+    print(f"[USER FILTER DETAIL] chat={m.chat_id} msg={m.id} post_author={post_author!r} from_id={from_peer!r} anonymous={anonymous_sender}", flush=True)
 
     kind = u.get("kind", "all")
     is_bot = bool(getattr(sender_obj, "bot", False)) if sender_obj else False
@@ -340,7 +350,12 @@ async def sender_ok(r, m):
             perm_cache[cache_key] = (time.time(), is_admin)
 
     if configured_ids:
-        selected = id_match
+        selected = id_match or (anonymous_sender and author_match)
+        # An anonymous sender has no user ID to compare. Under BLACKLIST, do not
+        # silently allow an unresolved sender; use AUTHORS tags to permit/block
+        # specific signatures, otherwise fail closed for anonymous posts.
+        if anonymous_sender and not authors and u.get("mode", "black") == "black":
+            selected = True
     elif authors:
         selected = author_match
     elif kind == "bots":
@@ -401,7 +416,7 @@ VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".avi", ".mkv", ".webm", ".mpeg", ".mpg", 
 
 def is_video(m):
     """Recognize native videos and video documents using MIME, attributes or filename."""
-    if getattr(m, "gif", False) or getattr(m, "sticker", False):
+    if getattr(m, "gif", False) or is_sticker_message(m):
         return False
     if getattr(m, "video", None) or getattr(m, "video_note", None):
         return True
@@ -1266,7 +1281,7 @@ async def send_one(dst, msgs, text, ents, r=None, name=""):
     # is classified as a video; the DocumentAttributeSticker is essential.
     # Do not use forward_messages or InputMediaDocument here: some source chats
     # disallow forwarding, and a bare document reference has produced video UI.
-    if len(media) == 1 and getattr(media[0], "sticker", None):
+    if len(media) == 1 and is_sticker_message(media[0]):
         sticker = media[0]
         doc = sticker.document
         attrs = list(getattr(doc, "attributes", None) or [])
