@@ -20,6 +20,9 @@ API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 SESSION = os.environ["SESSION_STRING"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
+# Set a different BOT_INSTANCE_ID on each Render service (e.g. bot_a / bot_b).
+# This namespaces Saved Messages config and multi-user registry records.
+BOT_INSTANCE_ID = re.sub(r"[^A-Za-z0-9_-]", "_", os.environ.get("BOT_INSTANCE_ID", "default"))[:40] or "default"
 OWNER = int(os.environ.get("OWNER_ID") or 0)          # defaults to your own account id
 MAX_FILE_MB = int(os.environ.get("MAX_FILE_MB", "200"))
 TZ_NAME = os.environ.get("TZ_NAME", "Asia/Kolkata")
@@ -87,10 +90,10 @@ CLEAN_TYPES = ["audio", "video", "voice", "animation", "photo", "sticker", "docu
 ROUTE_DEFAULT = {"src": [], "dst": [], "private": False, "enabled": True,
                  "white": [], "black": [], "replace": [], "delay": 0, "skip": [], "sched": "",
                  "rmlines": [], "users": None, "wm": None, "clean": [], "topics": {}, "dst_topics": {}, "footer": "", "thumb": None, "sender": None}
-MARK = "#TELEFEED_CFG\n"
+MARK = f"#TELEFEED_CFG_{BOT_INSTANCE_ID}\n"
 
 # ---------------------------------------------------------------- persistence
-MARK_FILE = "#TELEFEED_CFG_FILE"
+MARK_FILE = f"#TELEFEED_CFG_FILE_{BOT_INSTANCE_ID}"
 
 async def _cfg_candidates():
     """Every config message in Saved Messages, newest first (text version or file version)."""
@@ -2289,7 +2292,8 @@ def _uname(u):
 
 async def reg_save():
     oc = ctxs[OWNER].client
-    text = "#TFALLOW\n" + json.dumps({"allowed": reg["allowed"]})
+    allow_mark = f"#TFALLOW_{BOT_INSTANCE_ID}\\n"
+    text = allow_mark + json.dumps({"allowed": reg["allowed"]})
     try:
         if reg["allow_msg"]: await oc.edit_message("me", reg["allow_msg"], text)
         else: reg["allow_msg"] = (await oc.send_message("me", text)).id
@@ -2300,7 +2304,7 @@ async def reg_save():
 
 async def sess_put(uid, session):
     oc = ctxs[OWNER].client
-    text = f"#TFU {uid} " + FERNET.encrypt(session.encode()).decode()      # encrypted at rest
+    text = f"#TFU_{BOT_INSTANCE_ID} {uid} " + FERNET.encrypt(session.encode()).decode()      # encrypted at rest
     if uid in reg["sess"]: await oc.edit_message("me", reg["sess"][uid], text)
     else: reg["sess"][uid] = (await oc.send_message("me", text)).id
 
@@ -2507,16 +2511,18 @@ async def on_msg(e):
 
 async def restore_users():
     oc = ctxs[OWNER].client
-    async for m in oc.iter_messages("me", search="#TFALLOW", limit=5):
-        if m.out and (m.message or "").startswith("#TFALLOW\n"):
+    allow_mark = f"#TFALLOW_{BOT_INSTANCE_ID}\\n"
+    async for m in oc.iter_messages("me", search=f"#TFALLOW_{BOT_INSTANCE_ID}", limit=5):
+        if m.out and (m.message or "").startswith(allow_mark):
             try:
-                reg["allowed"] = list(json.loads(m.message[len("#TFALLOW\n"):]).get("allowed", []))
+                reg["allowed"] = list(json.loads(m.message[len(allow_mark):]).get("allowed", []))
                 reg["allow_msg"] = m.id
                 break
             except Exception as ex:
                 print("registry load error:", ex)
-    async for m in oc.iter_messages("me", search="#TFU", limit=300):
-        if not (m.out and (m.message or "").startswith("#TFU ")): continue
+    user_mark = f"#TFU_{BOT_INSTANCE_ID} "
+    async for m in oc.iter_messages("me", search=f"#TFU_{BOT_INSTANCE_ID}", limit=300):
+        if not (m.out and (m.message or "").startswith(user_mark)): continue
         try:
             _, uid, tok = m.message.split(" ", 2); uid = int(uid)
             if uid in ctxs or len(ctxs) - 1 >= MAX_USERS: continue
